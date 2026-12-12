@@ -17,29 +17,26 @@ def main():
 
     root_dir = os.path.abspath(os.path.dirname(__file__))
     android_dir = os.path.join(root_dir, 'android')
-    gradle_cmd = 'gradlew' if os.name == 'nt' else './gradlew'
-    if not os.path.exists(os.path.join(android_dir, 'gradlew.bat' if os.name == 'nt' else 'gradlew')):
-        gradle_cmd = 'gradle'
+    wrapper = os.path.join(android_dir, 'gradlew.bat' if os.name == 'nt' else 'gradlew')
+    gradle_cmd = wrapper if os.path.exists(wrapper) else (shutil.which('gradle') or 'gradle')
 
     cmd = [gradle_cmd, 'assembleRelease' if args.release else 'assembleDebug']
+    env = os.environ.copy()
     if args.release:
         keystore_path = os.path.join(root_dir, 'dev', 'keys', 'android')
         password_path = os.path.join(root_dir, 'dev', 'keys', 'pass.txt')
         if os.path.exists(keystore_path) and os.path.exists(password_path):
             with open(password_path, 'r', encoding='utf-8') as f:
                 pwd = f.read().strip()
-            cmd.extend([
-                f'-Pandroid.injected.signing.store.file={keystore_path}',
-                f'-Pandroid.injected.signing.store.password={pwd}',
-                '-Pandroid.injected.signing.key.alias=pristine',
-                f'-Pandroid.injected.signing.key.password={pwd}',
-            ])
+            env['PRISTINE_KEYSTORE_FILE'] = keystore_path
+            env['PRISTINE_KEYSTORE_PASS'] = pwd
+            env['PRISTINE_KEY_ALIAS'] = 'pristine'
             print("Loaded signing configuration and password from dev/keys/pass.txt")
         else:
             print("Warning: Keystore or pass.txt not found in dev/keys/. Building unsigned release APK.")
 
     try:
-        subprocess.run(cmd, cwd=android_dir, shell=True, check=True)
+        subprocess.run(cmd, cwd=android_dir, env=env, check=True)
     except subprocess.CalledProcessError as e:
         print(f"Error: Build failed with code {e.returncode}")
         sys.exit(1)

@@ -15,8 +15,25 @@ android {
         versionName = "1.2"
     }
 
+    signingConfigs {
+        create("release") {
+            val ksFile = System.getenv("PRISTINE_KEYSTORE_FILE")
+            val ksPass = System.getenv("PRISTINE_KEYSTORE_PASS")
+            if (!ksFile.isNullOrBlank() && !ksPass.isNullOrBlank()) {
+                storeFile = file(ksFile)
+                storePassword = ksPass
+                keyAlias = System.getenv("PRISTINE_KEY_ALIAS") ?: "pristine"
+                keyPassword = ksPass
+            }
+        }
+    }
+
     buildTypes {
         release {
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null) {
+                signingConfig = relSigning
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
