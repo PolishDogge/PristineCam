@@ -632,7 +632,7 @@ class StreamingService : LifecycleService() {
     // ── Resolution presets ────────────────────────────────────────────────────
 
     enum class StreamResolution(val label: String, val size: Size) {
-        RES_480P("480p",  Size(854,  480)),
+        RES_480P("480p",  Size(848,  480)),
         RES_720P("720p",  Size(1280, 720)),
         RES_1080P("1080p", Size(1920, 1080));
     }
