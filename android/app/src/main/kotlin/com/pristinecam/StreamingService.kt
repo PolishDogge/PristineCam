@@ -510,8 +510,7 @@ class StreamingService : LifecycleService() {
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
 
-        val ySize  = w * h
-        val uvSize = w * h / 2
+        val ySize = w * h
 
         val yBuf = yPlane.buffer
         val yRow = yPlane.rowStride
@@ -530,20 +529,18 @@ class StreamingService : LifecycleService() {
         val uBuf    = uPlane.buffer
         val vRowStr = vPlane.rowStride
         val vPixStr = vPlane.pixelStride
+        val uRowStr = uPlane.rowStride
+        val uPixStr = uPlane.pixelStride
 
-        if (vPixStr == 2 && vRowStr == w) {
-            vBuf.get(nv21, ySize, uvSize.coerceAtMost(vBuf.remaining()))
-        } else {
-            var offset = ySize
-            val halfH  = h / 2
-            val halfW  = w / 2
-            for (row in 0 until halfH) {
-                for (col in 0 until halfW) {
-                    val vIdx = row * vRowStr + col * vPixStr
-                    val uIdx = row * uPlane.rowStride + col * uPlane.pixelStride
-                    nv21[offset++] = vBuf.get(vIdx)
-                    nv21[offset++] = uBuf.get(uIdx)
-                }
+        var offset = ySize
+        val halfH  = h / 2
+        val halfW  = w / 2
+        for (row in 0 until halfH) {
+            for (col in 0 until halfW) {
+                val vIdx = row * vRowStr + col * vPixStr
+                val uIdx = row * uRowStr + col * uPixStr
+                nv21[offset++] = vBuf.get(vIdx)
+                nv21[offset++] = uBuf.get(uIdx)
             }
         }
     }
