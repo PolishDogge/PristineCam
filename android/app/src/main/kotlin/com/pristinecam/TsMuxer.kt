@@ -26,7 +26,6 @@ class TsMuxer {
         private const val SYNC_BYTE: Byte = 0x47
         private const val VIDEO_PID = 0x0100
         private const val PMT_PID   = 0x1000
-        private const val PAT_PID   = 0x0000
         private const val STREAM_TYPE_H264: Byte = 0x1B
         private const val PES_STREAM_ID_VIDEO: Byte = 0xE0.toByte()
 

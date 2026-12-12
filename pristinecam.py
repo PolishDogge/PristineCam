@@ -58,9 +58,9 @@ try:
     )
     from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QIntValidator, QPainter, QPixmap
     from PyQt6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
+        QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
         QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-        QSizePolicy, QSlider, QStatusBar, QVBoxLayout, QWidget,
+        QSizePolicy, QStatusBar, QVBoxLayout, QWidget,
     )
 except ImportError:
     print("ERROR: PyQt6 not installed.\n  pip install PyQt6")
@@ -81,15 +81,9 @@ except ImportError:
 # ─────────────────────────────────────────────────────────────────────────────
 
 __version__        = "1.2"
-TARGET_FPS         = 30
-FRAME_INTERVAL     = 1.0 / TARGET_FPS          # ~33.33 ms
-PREVIEW_FPS        = 30
-PREVIEW_EVERY_N    = TARGET_FPS // PREVIEW_FPS  # emit preview every 3rd frame
-PREVIEW_W, PREVIEW_H = 480, 270                # preview downscale resolution
 
 TIMEOUT_THREAD_JOIN = 3000       # ms
 TIMEOUT_CAP_JOIN    = 3.0        # seconds
-MAX_EMPTY_STREAK    = 45         # frames
 FPS_WINDOW_SIZE     = 60         # frames for moving average
 LATENCY_GOOD_MS     = 80
 LATENCY_WARN_MS     = 250
@@ -672,16 +666,6 @@ class PreviewWidget(QWidget):
             Qt.AlignmentFlag.AlignCenter,
             "Open PristineCam on your phone, then tap Connect"
         )
-
-
-class _Div(QFrame):
-    """Thin horizontal divider line."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFrameShape(QFrame.Shape.HLine)
-        self.setFixedHeight(1)
-        self.setStyleSheet("background:#22252e; border:none;")
 
 
 class _SectionLabel(QLabel):
@@ -1456,12 +1440,7 @@ QMainWindow, QDialog, QWidget {
     border-left: 1px solid #27272a;
 }
 
-/* ─ Cards / Groups ───────────────────────────────────────────────── */
-QFrame#Card {
-    background: #18181b;
-    border: 1px solid #27272a;
-    border-radius: 8px;
-}
+/* ─ Labels ───────────────────────────────────────────────────────── */
 QLabel {
     color: #a1a1aa;
     background: transparent;

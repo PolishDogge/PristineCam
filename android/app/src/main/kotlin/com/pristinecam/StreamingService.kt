@@ -215,7 +215,6 @@ class StreamingService : LifecycleService() {
                         codec = "h264"
                     )
                 }
-                server.batteryProvider = { readBatteryStatus() }
                 server.start()
                 mjpegServer = server
                 currentPort = p
@@ -278,7 +277,6 @@ class StreamingService : LifecycleService() {
         mjpegServer.onAllClientsDisconnected = null  // prevent stale callbacks
         mjpegServer.onH264ClientConnected    = null
         mjpegServer.statusProvider           = null
-        mjpegServer.batteryProvider          = null
         mjpegServer.stop()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)

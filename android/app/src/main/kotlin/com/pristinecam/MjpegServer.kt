@@ -84,11 +84,6 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
      */
     var statusProvider: (() -> StreamStatus)? = null
 
-    /**
-     * Legacy callback for battery status.
-     */
-    var batteryProvider: (() -> Pair<Int, Boolean>)? = null
-
     /** Grace-period timer thread — cancelled if a new client connects. */
     @Volatile
     private var graceTimer: Thread? = null
@@ -127,13 +122,10 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
     }
 
     private fun serveStatus(): Response {
-        val json = if (statusProvider != null) {
-            val s = statusProvider!!.invoke()
-            """{"battery":${s.battery},"charging":${s.charging},"fps":${s.fps},"width":${s.width},"height":${s.height},"codec":"${s.codec}"}"""
-        } else {
-            val (level, charging) = batteryProvider?.invoke() ?: Pair(-1, false)
-            """{"battery":$level,"charging":$charging}"""
-        }
+        val s = statusProvider?.invoke()
+            ?: return newFixedLengthResponse(Response.Status.OK, "application/json", """{"battery":-1,"charging":false}""")
+                .also { it.addHeader("Cache-Control", "no-cache") }
+        val json = """{"battery":${s.battery},"charging":${s.charging},"fps":${s.fps},"width":${s.width},"height":${s.height},"codec":"${s.codec}"}"""
         return newFixedLengthResponse(Response.Status.OK, "application/json", json)
             .also { it.addHeader("Cache-Control", "no-cache") }
     }

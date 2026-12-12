@@ -63,13 +63,13 @@ def main():
 
     try:
         # 1. Build Debug APK
-        run_command([python_bin, 'build_debug.py', '--outdir', out_dir], cwd=root_dir)
+        run_command([python_bin, 'build_apk.py', '--outdir', out_dir], cwd=root_dir)
         debug_apk = os.path.join(out_dir, 'PristineCam-Debug.apk')
         if not os.path.exists(debug_apk):
             raise FileNotFoundError(f"Debug APK was not found at {debug_apk}")
 
         # 2. Build Release APK
-        run_command([python_bin, 'build_release.py', '--outdir', out_dir], cwd=root_dir)
+        run_command([python_bin, 'build_apk.py', '--release', '--outdir', out_dir], cwd=root_dir)
         release_apk = os.path.join(out_dir, 'PristineCam-Release.apk')
         if not os.path.exists(release_apk):
             raise FileNotFoundError(f"Release APK was not found at {release_apk}")
