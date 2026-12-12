@@ -421,10 +421,6 @@ class StreamWorker(QObject):
         if cap is not None:
             cap.release()
 
-        # Clean up the env var so it doesn't leak into unrelated captures
-        if is_ts:
-            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-
     # ── Consumer loop (QThread) ───────────────────────────────────────────
 
     @pyqtSlot()
@@ -554,8 +550,8 @@ class StreamWorker(QObject):
         finally:
             self._running = False
             self._frame_event.set()  # unblock capture if it's setting
-            cap_thread.join(timeout=TIMEOUT_CAP_JOIN)
             _vcam_close(cam)
+            cap_thread.join(timeout=TIMEOUT_CAP_JOIN)
             self.status_changed.emit("disconnected")
 
     # ── Transform helper ──────────────────────────────────────────────────
@@ -1267,6 +1263,8 @@ class MainWindow(QMainWindow):
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
 
         self._worker.frame_ready.connect(self._preview.set_frame)
         self._worker.fps_updated.connect(self._on_fps)
@@ -1289,10 +1287,10 @@ class MainWindow(QMainWindow):
     def _do_disconnect(self) -> None:
         self._connected = False
         if self._worker:
+            self._worker.blockSignals(True)
             self._worker.stop()
         if self._thread:
             self._thread.quit()
-            self._thread.wait(TIMEOUT_THREAD_JOIN)
         self._worker = None
         self._thread = None
         if self._usb.isChecked():
