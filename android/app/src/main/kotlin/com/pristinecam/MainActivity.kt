@@ -74,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.OptIn
+import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -170,6 +171,7 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
     val screenSaverActive by service.isScreenSaverActive.collectAsStateWithLifecycle()
     val torchEnabled      by service.torchEnabled.collectAsStateWithLifecycle()
     val exposureIndex     by service.exposureIndex.collectAsStateWithLifecycle()
+    val exposureRange     by service.exposureRange.collectAsStateWithLifecycle()
     val wbMode            by service.wbMode.collectAsStateWithLifecycle()
     val isFrontCamera     by service.isFrontCamera.collectAsStateWithLifecycle()
 
@@ -453,13 +455,15 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
                         }
 
                         // Exposure
-                        Text("Exposure", style = MaterialTheme.typography.bodyMedium)
-                        Slider(
-                            value         = exposureIndex.toFloat(),
-                            onValueChange = { service.stepExposure(it.toInt()) },
-                            valueRange    = -4f..4f,
-                            steps         = 7
-                        )
+                        if (exposureRange.upper > exposureRange.lower) {
+                            Text("Exposure", style = MaterialTheme.typography.bodyMedium)
+                            Slider(
+                                value         = exposureIndex.toFloat(),
+                                onValueChange = { service.stepExposure(it.roundToInt()) },
+                                valueRange    = exposureRange.lower.toFloat()..exposureRange.upper.toFloat(),
+                                steps         = (exposureRange.upper - exposureRange.lower - 1).coerceAtLeast(0)
+                            )
+                        }
 
                         // White balance
                         val wbOptions = listOf("AUTO", "DAYLIGHT", "CLOUDY", "FLUORESCENT", "INCANDESCENT")

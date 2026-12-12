@@ -110,6 +110,9 @@ class StreamingService : LifecycleService() {
     private val _exposureIndex = MutableStateFlow(0)
     val exposureIndex: StateFlow<Int> = _exposureIndex.asStateFlow()
 
+    private val _exposureRange = MutableStateFlow(Range(-4, 4))
+    val exposureRange: StateFlow<Range<Int>> = _exposureRange.asStateFlow()
+
     private val _wbMode = MutableStateFlow("AUTO")
     val wbMode: StateFlow<String> = _wbMode.asStateFlow()
 
@@ -347,8 +350,10 @@ class StreamingService : LifecycleService() {
     }
 
     fun stepExposure(index: Int) {
-        camera?.cameraControl?.setExposureCompensationIndex(index)
-        _exposureIndex.value = index
+        val r = _exposureRange.value
+        val clamped = index.coerceIn(r.lower, r.upper)
+        camera?.cameraControl?.setExposureCompensationIndex(clamped)
+        _exposureIndex.value = clamped
     }
 
     fun setWhiteBalance(modeName: String) {
@@ -455,6 +460,11 @@ class StreamingService : LifecycleService() {
                 return
             }
             applyCamera2Options()
+            camera?.cameraInfo?.exposureState?.exposureCompensationRange?.let { r ->
+                _exposureRange.value = r
+                val clamped = _exposureIndex.value.coerceIn(r.lower, r.upper)
+                if (clamped != _exposureIndex.value) _exposureIndex.value = clamped
+            }
             if (_torchEnabled.value) camera?.cameraControl?.enableTorch(true)
             if (_exposureIndex.value != 0) camera?.cameraControl?.setExposureCompensationIndex(_exposureIndex.value)
         }
