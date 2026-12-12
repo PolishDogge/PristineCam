@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.WindowManager
@@ -97,9 +98,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) bindToService() else finish()
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val camGranted = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (camGranted) bindToService() else finish()
     }
 
     // ── Activity lifecycle ──────────────────────────────────────────────────────────
@@ -134,13 +137,18 @@ class MainActivity : ComponentActivity() {
     // ── Permission + binding ────────────────────────────────────────────────────────
 
     private fun checkAndRequestPermission() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val missing = mutableListOf<String>()
+        if (!hasCam) missing.add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
         ) {
-            bindToService()
-        } else {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        if (hasCam) bindToService()
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun bindToService() {
