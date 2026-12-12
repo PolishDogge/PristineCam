@@ -1449,6 +1449,10 @@ class MainWindow(QMainWindow):
                 "background:#0e3832; border:1px solid #22c4a8; border-radius:6px;"
                 "padding:4px 10px; color:#22c4a8; font-size:11px; font-weight:600;"
             )
+            self._preview.set_empty_state(
+                "Preview paused",
+                "Virtual camera is active — check Show preview to monitor",
+            )
 
         if state == "disconnected" and self._connected:
             self._do_disconnect()
