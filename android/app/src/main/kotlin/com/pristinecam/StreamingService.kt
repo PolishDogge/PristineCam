@@ -456,6 +456,10 @@ class StreamingService : LifecycleService() {
      */
     private fun encodeAndPush(proxy: ImageProxy) {
         try {
+            val needH264 = mjpegServer.hasH264Clients()
+            val needMjpeg = mjpegServer.hasMjpegClients()
+            if (!needH264 && !needMjpeg) return
+
             val width  = proxy.width
             val height = proxy.height
             val expectedSize = width * height * 3 / 2
@@ -464,21 +468,23 @@ class StreamingService : LifecycleService() {
             }
             yuvToNv21(proxy, reusableNv21)
 
-            val ptsUs = proxy.imageInfo.timestamp / 1000L
-
-            // Feed hardware H.264 encoder under lock so stop/resize never races
-            synchronized(encoderLock) {
-                if (encoderEnabled) {
-                    ensureH264Encoder(width, height)
-                    h264Encoder?.encodeFrame(reusableNv21, ptsUs)
+            if (needH264) {
+                val ptsUs = proxy.imageInfo.timestamp / 1000L
+                // Feed hardware H.264 encoder under lock so stop/resize never races
+                synchronized(encoderLock) {
+                    if (encoderEnabled) {
+                        ensureH264Encoder(width, height)
+                        h264Encoder?.encodeFrame(reusableNv21, ptsUs)
+                    }
                 }
             }
 
-            // Feed MJPEG fallback
-            val yuvImg = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
-            reusableOutStream.reset()
-            yuvImg.compressToJpeg(Rect(0, 0, width, height), jpegQuality, reusableOutStream)
-            mjpegServer.pushFrame(reusableOutStream.toByteArray())
+            if (needMjpeg) {
+                val yuvImg = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
+                reusableOutStream.reset()
+                yuvImg.compressToJpeg(Rect(0, 0, width, height), jpegQuality, reusableOutStream)
+                mjpegServer.pushFrame(reusableOutStream.toByteArray())
+            }
         } finally {
             proxy.close()
         }

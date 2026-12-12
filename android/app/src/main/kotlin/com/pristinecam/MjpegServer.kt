@@ -47,9 +47,13 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
     }
 
     private val h264Clients = CopyOnWriteArrayList<H264Client>()
+    private val mjpegClients = AtomicInteger(0)
 
     /** Number of clients currently receiving the stream. */
     val activeClients = AtomicInteger(0)
+
+    fun hasH264Clients(): Boolean = h264Clients.isNotEmpty()
+    fun hasMjpegClients(): Boolean = mjpegClients.get() > 0
 
     /**
      * Called (on a background thread) when the last streaming client
@@ -198,6 +202,7 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
         // A new client just connected — cancel any pending auto-shutdown grace timer.
         cancelGraceTimer()
         activeClients.incrementAndGet()
+        mjpegClients.incrementAndGet()
 
         // One daemon thread per connected client: writes MJPEG parts to the pipe.
         // NanoHTTPD reads from pipedIn and sends the bytes to the TCP socket.
@@ -231,6 +236,7 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
                 // Service shutdown.
             } finally {
                 runCatching { pipedOut.close() }
+                mjpegClients.decrementAndGet()
                 onClientDisconnected()
             }
         }, "pristinecam-stream-${activeClients.get()}").also { it.isDaemon = true }.start()
