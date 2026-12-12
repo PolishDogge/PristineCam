@@ -6,20 +6,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 private val PristineDarkColors = darkColorScheme(
-    primary             = Teal80,
-    onPrimary           = Color(0xFF00352E),
-    primaryContainer    = Teal20,
-    onPrimaryContainer  = Color(0xFFA7F3ED),
-    secondary           = Teal60,
-    onSecondary         = Color(0xFF003733),
-    background          = Surface0,
-    onBackground        = OnSurface,
-    surface             = Surface0,
-    onSurface           = OnSurface,
-    surfaceVariant      = Surface2,
-    onSurfaceVariant    = Subtle,
-    outline             = Color(0xFF3A3F3F),
-    error               = Crimson,
+    primary             = TealAccent,
+    onPrimary           = Color(0xFF081412),
+    primaryContainer    = TealContainer,
+    onPrimaryContainer  = Color(0xFFA9F4E6),
+    secondary           = TealDeep,
+    onSecondary         = Color(0xFF081412),
+    tertiaryContainer   = Color(0xFF2B2212),
+    onTertiaryContainer = Color(0xFFFAD89D),
+    background          = ChassisBg,
+    onBackground        = IvoryText,
+    surface             = ChassisBg,
+    onSurface           = IvoryText,
+    surfaceVariant      = PanelBg,
+    onSurfaceVariant    = AshText,
+    outline             = Hairline,
+    error               = TallyRed,
     onError             = Color(0xFFFFFFFF)
 )
 
