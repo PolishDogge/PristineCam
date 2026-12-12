@@ -110,6 +110,9 @@ class StreamingService : LifecycleService() {
     private val _wbMode = MutableStateFlow("AUTO")
     val wbMode: StateFlow<String> = _wbMode.asStateFlow()
 
+    private val _isFrontCamera = MutableStateFlow(false)
+    val isFrontCamera: StateFlow<Boolean> = _isFrontCamera.asStateFlow()
+
     // ── Camera ────────────────────────────────────────────────────────────────
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -302,6 +305,7 @@ class StreamingService : LifecycleService() {
      * Safe to call while streaming; triggers a camera rebind.
      */
     fun setLensFacing(useFront: Boolean) {
+        _isFrontCamera.value = useFront
         cameraSelector = if (useFront)
             CameraSelector.DEFAULT_FRONT_CAMERA
         else
@@ -346,19 +350,25 @@ class StreamingService : LifecycleService() {
         _exposureIndex.value = index
     }
 
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     fun setWhiteBalance(modeName: String) {
         _wbMode.value = modeName
-        val awbMode = when (modeName) {
+        applyCamera2Options()
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun applyCamera2Options() {
+        val ctrl = camera?.cameraControl ?: return
+        val awbMode = when (_wbMode.value) {
             "DAYLIGHT"     -> 5
             "CLOUDY"       -> 7
             "FLUORESCENT"  -> 3
             "INCANDESCENT" -> 2
             else           -> 1  // AUTO
         }
-        val ctrl = camera?.cameraControl ?: return
-        val cam2 = Camera2CameraControl.from(ctrl)
-        cam2.captureRequestOptions = CaptureRequestOptions.Builder()
+        val fps = _targetFps.value
+        val range = if (fps >= 60) Range(60, 60) else Range(30, 30)
+        Camera2CameraControl.from(ctrl).captureRequestOptions = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbMode)
             .build()
     }
@@ -420,14 +430,9 @@ class StreamingService : LifecycleService() {
         if (useCases.isNotEmpty()) {
             runCatching {
                 camera = provider.bindToLifecycle(this, cameraSelector, *useCases.toTypedArray())
-                camera?.cameraControl?.let { ctrl ->
-                    val cam2 = Camera2CameraControl.from(ctrl)
-                    val fps = _targetFps.value
-                    val range = if (fps >= 60) Range(60, 60) else Range(30, 30)
-                    cam2.captureRequestOptions = CaptureRequestOptions.Builder()
-                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
-                        .build()
-                }
+                applyCamera2Options()
+                if (_torchEnabled.value) camera?.cameraControl?.enableTorch(true)
+                if (_exposureIndex.value != 0) camera?.cameraControl?.setExposureCompensationIndex(_exposureIndex.value)
             }
         }
     }

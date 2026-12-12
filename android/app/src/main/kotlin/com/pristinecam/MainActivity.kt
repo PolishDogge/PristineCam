@@ -164,9 +164,9 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
     val torchEnabled      by service.torchEnabled.collectAsStateWithLifecycle()
     val exposureIndex     by service.exposureIndex.collectAsStateWithLifecycle()
     val wbMode            by service.wbMode.collectAsStateWithLifecycle()
+    val isFrontCamera     by service.isFrontCamera.collectAsStateWithLifecycle()
 
     var showPreview          by remember { mutableStateOf(true) }
-    var isFrontCamera        by remember { mutableStateOf(false) }
     var showOptions          by remember { mutableStateOf(false) }
     var showCameraControls   by remember { mutableStateOf(false) }   // per-session option, default OFF
     val previewView          = remember { PreviewView(activity) }
@@ -397,10 +397,7 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
                 }
 
                 OutlinedButton(
-                    onClick  = {
-                        isFrontCamera = !isFrontCamera
-                        service.setLensFacing(isFrontCamera)
-                    },
+                    onClick  = { service.setLensFacing(!isFrontCamera) },
                     modifier = Modifier.weight(1f).height(48.dp),
                     shape    = RoundedCornerShape(12.dp)
                 ) {
