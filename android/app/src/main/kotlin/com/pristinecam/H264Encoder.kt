@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Hardware H.264 / AVC video encoder using Android's native MediaCodec API.
  *
- * Configured in All-Intra mode (KEY_I_FRAME_INTERVAL = 0) for zero inter-frame
- * dependency, providing instant client sync and zero video artifacting on Wi-Fi packet drops.
+ * Configured with a 1-second keyframe interval (KEY_I_FRAME_INTERVAL = 1)
+ * and on-demand sync frames when new clients connect.
  */
 class H264Encoder(
     val width: Int,
