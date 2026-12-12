@@ -47,7 +47,9 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
     }
 
     private val h264Clients = CopyOnWriteArrayList<H264Client>()
+    private val mjpegPipes = CopyOnWriteArrayList<PipedOutputStream>()
     private val mjpegClients = AtomicInteger(0)
+    @Volatile private var isStopped = false
 
     /** Number of clients currently receiving the stream. */
     val activeClients = AtomicInteger(0)
@@ -203,13 +205,14 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
         cancelGraceTimer()
         activeClients.incrementAndGet()
         mjpegClients.incrementAndGet()
+        mjpegPipes.add(pipedOut)
 
         // One daemon thread per connected client: writes MJPEG parts to the pipe.
         // NanoHTTPD reads from pipedIn and sends the bytes to the TCP socket.
         Thread({
             try {
                 var lastVersion = -1L
-                while (true) {
+                while (!isStopped) {
                     val current = frameVersion.get()
                     if (current != lastVersion) {
                         lastVersion = current
@@ -224,7 +227,7 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
                         pipedOut.flush()
                     } else {
                         synchronized(frameLock) {
-                            if (frameVersion.get() == lastVersion) {
+                            if (!isStopped && frameVersion.get() == lastVersion) {
                                 frameLock.wait(WAIT_TIMEOUT_MS)
                             }
                         }
@@ -235,6 +238,7 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
             } catch (_: InterruptedException) {
                 // Service shutdown.
             } finally {
+                mjpegPipes.remove(pipedOut)
                 runCatching { pipedOut.close() }
                 mjpegClients.decrementAndGet()
                 onClientDisconnected()
@@ -287,11 +291,16 @@ class MjpegServer(port: Int) : NanoHTTPD(port) {
     }
 
     override fun stop() {
+        isStopped = true
         cancelGraceTimer()
         for (client in h264Clients) {
             client.isClosed = true
         }
         h264Clients.clear()
+        for (pipe in mjpegPipes) {
+            runCatching { pipe.close() }
+        }
+        mjpegPipes.clear()
         synchronized(frameLock) { frameLock.notifyAll() }
         super.stop()
     }
