@@ -11,12 +11,29 @@ android {
         applicationId = "com.pristinecam"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.2"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksFile = System.getenv("PRISTINE_KEYSTORE_FILE")
+            val ksPass = System.getenv("PRISTINE_KEYSTORE_PASS")
+            if (!ksFile.isNullOrBlank() && !ksPass.isNullOrBlank()) {
+                storeFile = file(ksFile)
+                storePassword = ksPass
+                keyAlias = System.getenv("PRISTINE_KEY_ALIAS") ?: "pristine"
+                keyPassword = ksPass
+            }
+        }
     }
 
     buildTypes {
         release {
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null) {
+                signingConfig = relSigning
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -78,4 +95,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-service:2.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -18,8 +19,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
+import android.util.Range
 import android.util.Size
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -82,6 +86,18 @@ class StreamingService : LifecycleService() {
     private val _resolution = MutableStateFlow(StreamResolution.RES_720P)
     val resolution: StateFlow<StreamResolution> = _resolution.asStateFlow()
 
+    /** Target framerate preset (30 or 60 FPS), observable by the UI. */
+    private val _targetFps = MutableStateFlow(30)
+    val targetFps: StateFlow<Int> = _targetFps.asStateFlow()
+
+    fun setTargetFps(fps: Int) {
+        if (fps == _targetFps.value) return
+        _targetFps.value = fps
+        if (_isStreaming.value) {
+            rebindCamera()
+        }
+    }
+
     /** OLED saver — true = pure black overlay + brightness 0. Auto-set after 1 min of streaming. */
     private val _isScreenSaverActive = MutableStateFlow(false)
     val isScreenSaverActive: StateFlow<Boolean> = _isScreenSaverActive.asStateFlow()
@@ -94,8 +110,14 @@ class StreamingService : LifecycleService() {
     private val _exposureIndex = MutableStateFlow(0)
     val exposureIndex: StateFlow<Int> = _exposureIndex.asStateFlow()
 
+    private val _exposureRange = MutableStateFlow(Range(-4, 4))
+    val exposureRange: StateFlow<Range<Int>> = _exposureRange.asStateFlow()
+
     private val _wbMode = MutableStateFlow("AUTO")
     val wbMode: StateFlow<String> = _wbMode.asStateFlow()
+
+    private val _isFrontCamera = MutableStateFlow(false)
+    val isFrontCamera: StateFlow<Boolean> = _isFrontCamera.asStateFlow()
 
     // ── Camera ────────────────────────────────────────────────────────────────
 
@@ -115,6 +137,12 @@ class StreamingService : LifecycleService() {
 
     private var mjpegServer = MjpegServer(DEFAULT_PORT)
     var jpegQuality: Int = DEFAULT_QUALITY
+
+    // ── H.264 All-Intra Encoder & MPEG-TS Muxer ──────────────────────────────
+    private var h264Encoder: H264Encoder? = null
+    private val encoderLock = Any()
+    @Volatile private var encoderEnabled = false
+    private val tsMuxer = TsMuxer()
 
     // ── Wake lock ─────────────────────────────────────────────────────────────
 
@@ -167,69 +195,74 @@ class StreamingService : LifecycleService() {
     fun startStreaming() {
         if (_isStreaming.value) return
         acquireWakeLock()
-        postForegroundNotification()
-
-        // Auto-shutdown: when the last PC client disconnects and no new client
-        // reconnects within 5 seconds, stop everything automatically.
-        mjpegServer.onAllClientsDisconnected = {
-            mainHandler.post { stopStreamingAndSelf() }
-        }
-
-        // Supply battery level and charging state to the /status endpoint.
-        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
-        mjpegServer.batteryProvider = {
-            val level    = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            val charging = if (Build.VERSION.SDK_INT >= 28) {
-                bm.isCharging
-            } else {
-                val intent = registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
-                val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-                status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            }
-            Pair(level, charging)
-        }
+        postForegroundNotification(DEFAULT_PORT)
 
         var started = false
         var currentPort = DEFAULT_PORT
         // Try up to 10 different ports if 8080 is in use
-        for (p in DEFAULT_PORT..DEFAULT_PORT+10) {
+        for (p in DEFAULT_PORT..DEFAULT_PORT + 10) {
             try {
-                mjpegServer = MjpegServer(p)
-                mjpegServer.onAllClientsDisconnected = {
+                val server = MjpegServer(p)
+                server.onAllClientsDisconnected = {
                     mainHandler.post { stopStreamingAndSelf() }
                 }
-                mjpegServer.batteryProvider = {
-                    val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
-                    val level    = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                    val charging = if (android.os.Build.VERSION.SDK_INT >= 28) {
-                        bm.isCharging
-                    } else {
-                        false // Simplified fallback
-                    }
-                    Pair(level, charging)
+                server.statusProvider = {
+                    val (level, charging) = readBatteryStatus()
+                    val res = _resolution.value.size
+                    MjpegServer.StreamStatus(
+                        battery = level,
+                        charging = charging,
+                        fps = _targetFps.value,
+                        width = res.width,
+                        height = res.height,
+                        codec = "h264"
+                    )
                 }
-                mjpegServer.start()
+                server.start()
+                mjpegServer = server
                 currentPort = p
                 started = true
                 break
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (_: Exception) {
+                // Port in use, retry next port
             }
         }
         
         if (!started) {
             // Failed to bind to any port, abort streaming
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             _isStreaming.value = false
             return
         }
+
+        // Update notification with the actual bound port
+        postForegroundNotification(currentPort)
         
         registerNsd(currentPort)
+        mjpegServer.onH264ClientConnected = {
+            synchronized(encoderLock) { h264Encoder?.requestKeyFrame() }
+        }
+        synchronized(encoderLock) { encoderEnabled = true }
         initCamera()
         _isStreaming.value = true
         refreshStreamUrl(currentPort)
 
         // Schedule OLED saver after 1 minute of streaming.
         mainHandler.postDelayed(screenSaverRunnable, SCREEN_SAVER_DELAY_MS)
+    }
+
+    private fun readBatteryStatus(): Pair<Int, Boolean> {
+        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+        val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val charging = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            bm.isCharging
+        } else {
+            val intent = registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        }
+        return Pair(level, charging)
     }
 
     /** Stop all streaming activity; the service stays alive if still bound. */
@@ -239,8 +272,14 @@ class StreamingService : LifecycleService() {
         _isScreenSaverActive.value = false
         unregisterNsd()
         releaseCamera()
+        synchronized(encoderLock) {
+            encoderEnabled = false
+            h264Encoder?.release()
+            h264Encoder = null
+        }
         mjpegServer.onAllClientsDisconnected = null  // prevent stale callbacks
-        mjpegServer.batteryProvider          = null
+        mjpegServer.onH264ClientConnected    = null
+        mjpegServer.statusProvider           = null
         mjpegServer.stop()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -270,6 +309,7 @@ class StreamingService : LifecycleService() {
      * Safe to call while streaming; triggers a camera rebind.
      */
     fun setLensFacing(useFront: Boolean) {
+        _isFrontCamera.value = useFront
         cameraSelector = if (useFront)
             CameraSelector.DEFAULT_FRONT_CAMERA
         else
@@ -310,23 +350,38 @@ class StreamingService : LifecycleService() {
     }
 
     fun stepExposure(index: Int) {
-        camera?.cameraControl?.setExposureCompensationIndex(index)
-        _exposureIndex.value = index
+        val r = _exposureRange.value
+        val clamped = index.coerceIn(r.lower, r.upper)
+        camera?.cameraControl?.setExposureCompensationIndex(clamped)
+        _exposureIndex.value = clamped
     }
 
-    @ExperimentalCamera2Interop
     fun setWhiteBalance(modeName: String) {
         _wbMode.value = modeName
-        val awbMode = when (modeName) {
+        applyCamera2Options()
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun applyCamera2Options() {
+        val cam = camera ?: return
+        val awbMode = when (_wbMode.value) {
             "DAYLIGHT"     -> 5
             "CLOUDY"       -> 7
             "FLUORESCENT"  -> 3
             "INCANDESCENT" -> 2
             else           -> 1  // AUTO
         }
-        val ctrl = camera?.cameraControl ?: return
-        val cam2 = Camera2CameraControl.from(ctrl)
-        cam2.captureRequestOptions = CaptureRequestOptions.Builder()
+        val fps = _targetFps.value
+        val supported = Camera2CameraInfo.from(cam.cameraInfo)
+            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val range = supported?.let { ranges ->
+            ranges.firstOrNull { it.lower == fps && it.upper == fps }
+                ?: ranges.filter { it.upper >= fps }.maxWithOrNull(compareBy({ it.lower }, { it.upper }))
+                ?: ranges.maxWithOrNull(compareBy({ it.upper }, { it.lower }))
+        } ?: Range(fps, fps)
+
+        Camera2CameraControl.from(cam.cameraControl).captureRequestOptions = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbMode)
             .build()
     }
@@ -386,9 +441,32 @@ class StreamingService : LifecycleService() {
             previewUseCase?.let { add(it) }
         }
         if (useCases.isNotEmpty()) {
-            runCatching {
+            val bound = try {
                 camera = provider.bindToLifecycle(this, cameraSelector, *useCases.toTypedArray())
+                true
+            } catch (e: Exception) {
+                Log.w("StreamingService", "Camera bind failed, retrying without preview", e)
+                val analysis = imageAnalysis
+                if (previewUseCase != null && analysis != null) {
+                    runCatching {
+                        provider.unbindAll()
+                        camera = provider.bindToLifecycle(this, cameraSelector, analysis)
+                    }.isSuccess
+                } else false
             }
+            if (!bound) {
+                Log.e("StreamingService", "Failed to bind camera use cases; stopping stream")
+                stopStreaming()
+                return
+            }
+            applyCamera2Options()
+            camera?.cameraInfo?.exposureState?.exposureCompensationRange?.let { r ->
+                _exposureRange.value = r
+                val clamped = _exposureIndex.value.coerceIn(r.lower, r.upper)
+                if (clamped != _exposureIndex.value) _exposureIndex.value = clamped
+            }
+            if (_torchEnabled.value) camera?.cameraControl?.enableTorch(true)
+            if (_exposureIndex.value != 0) camera?.cameraControl?.setExposureCompensationIndex(_exposureIndex.value)
         }
     }
 
@@ -406,11 +484,15 @@ class StreamingService : LifecycleService() {
     private val reusableOutStream = ByteArrayOutputStream(1024 * 1024)
 
     /**
-     * Convert YUV_420_888 → NV21 → JPEG on the dedicated analysis executor,
-     * then push the compressed bytes into the MjpegServer's AtomicReference.
+     * Convert YUV_420_888 → NV21 → H.264 (hardware) / JPEG (fallback)
+     * on the dedicated analysis executor, pushing compressed packets to MjpegServer.
      */
     private fun encodeAndPush(proxy: ImageProxy) {
         try {
+            val needH264 = mjpegServer.hasH264Clients()
+            val needMjpeg = mjpegServer.hasMjpegClients()
+            if (!needH264 && !needMjpeg) return
+
             val width  = proxy.width
             val height = proxy.height
             val expectedSize = width * height * 3 / 2
@@ -418,12 +500,47 @@ class StreamingService : LifecycleService() {
                 reusableNv21 = ByteArray(expectedSize)
             }
             yuvToNv21(proxy, reusableNv21)
-            val yuvImg = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
-            reusableOutStream.reset()
-            yuvImg.compressToJpeg(Rect(0, 0, width, height), jpegQuality, reusableOutStream)
-            mjpegServer.pushFrame(reusableOutStream.toByteArray())
+
+            if (needH264) {
+                val ptsUs = proxy.imageInfo.timestamp / 1000L
+                // Feed hardware H.264 encoder under lock so stop/resize never races
+                synchronized(encoderLock) {
+                    if (encoderEnabled) {
+                        ensureH264Encoder(width, height)
+                        h264Encoder?.encodeFrame(reusableNv21, ptsUs)
+                    }
+                }
+            }
+
+            if (needMjpeg) {
+                val yuvImg = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
+                reusableOutStream.reset()
+                yuvImg.compressToJpeg(Rect(0, 0, width, height), jpegQuality, reusableOutStream)
+                mjpegServer.pushFrame(reusableOutStream.toByteArray())
+            }
         } finally {
             proxy.close()
+        }
+    }
+
+    private fun ensureH264Encoder(
+        w: Int = _resolution.value.size.width,
+        h: Int = _resolution.value.size.height
+    ) {
+        val fps = _targetFps.value
+        val bitrate = when {
+            h >= 1080 || w >= 1080 -> if (fps >= 60) 10_000_000 else 6_000_000
+            h >= 720  || w >= 720  -> if (fps >= 60) 6_000_000 else 3_500_000
+            else                   -> if (fps >= 60) 3_000_000 else 2_000_000
+        }
+
+        if (h264Encoder == null || h264Encoder?.width != w || h264Encoder?.height != h || h264Encoder?.fps != fps) {
+            h264Encoder?.release()
+            h264Encoder = H264Encoder(w, h, fps, bitrate) { nalBytes, isKey ->
+                val ptsUs = System.nanoTime() / 1000L
+                val tsPacket = synchronized(tsMuxer) { tsMuxer.muxNal(nalBytes, ptsUs, isKey) }
+                mjpegServer.pushH264Ts(tsPacket)
+            }
         }
     }
 
@@ -437,8 +554,7 @@ class StreamingService : LifecycleService() {
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
 
-        val ySize  = w * h
-        val uvSize = w * h / 2
+        val ySize = w * h
 
         val yBuf = yPlane.buffer
         val yRow = yPlane.rowStride
@@ -457,20 +573,18 @@ class StreamingService : LifecycleService() {
         val uBuf    = uPlane.buffer
         val vRowStr = vPlane.rowStride
         val vPixStr = vPlane.pixelStride
+        val uRowStr = uPlane.rowStride
+        val uPixStr = uPlane.pixelStride
 
-        if (vPixStr == 2 && vRowStr == w) {
-            vBuf.get(nv21, ySize, uvSize.coerceAtMost(vBuf.remaining()))
-        } else {
-            var offset = ySize
-            val halfH  = h / 2
-            val halfW  = w / 2
-            for (row in 0 until halfH) {
-                for (col in 0 until halfW) {
-                    val vIdx = row * vRowStr + col * vPixStr
-                    val uIdx = row * uPlane.rowStride + col * uPlane.pixelStride
-                    nv21[offset++] = vBuf.get(vIdx)
-                    nv21[offset++] = uBuf.get(uIdx)
-                }
+        var offset = ySize
+        val halfH  = h / 2
+        val halfW  = w / 2
+        for (row in 0 until halfH) {
+            for (col in 0 until halfW) {
+                val vIdx = row * vRowStr + col * vPixStr
+                val uIdx = row * uRowStr + col * uPixStr
+                nv21[offset++] = vBuf.get(vIdx)
+                nv21[offset++] = uBuf.get(uIdx)
             }
         }
     }
@@ -479,7 +593,6 @@ class StreamingService : LifecycleService() {
 
     private fun acquireWakeLock() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        @Suppress("WakelockTimeout")
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)
             .apply { acquire(MAX_STREAM_MS) }
     }
@@ -518,7 +631,7 @@ class StreamingService : LifecycleService() {
 
     // ── Foreground notification ───────────────────────────────────────────────
 
-    private fun postForegroundNotification() {
+    private fun postForegroundNotification(activePort: Int = DEFAULT_PORT) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
@@ -540,7 +653,7 @@ class StreamingService : LifecycleService() {
 
         val notification: Notification = NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
             .setContentTitle("PristineCam — Streaming")
-            .setContentText("Serving camera on port $DEFAULT_PORT")
+            .setContentText("Serving camera on port $activePort")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
             .setContentIntent(openPi)
@@ -558,7 +671,7 @@ class StreamingService : LifecycleService() {
     // ── Resolution presets ────────────────────────────────────────────────────
 
     enum class StreamResolution(val label: String, val size: Size) {
-        RES_480P("480p",  Size(854,  480)),
+        RES_480P("480p",  Size(848,  480)),
         RES_720P("720p",  Size(1280, 720)),
         RES_1080P("1080p", Size(1920, 1080));
     }

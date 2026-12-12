@@ -19,7 +19,7 @@ Architecture:
 
 Usage
 -----
-    python gui_client.py
+    python pristinecam.py
 
 Dependencies
 ------------
@@ -27,40 +27,47 @@ Dependencies
 """
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+import typing
 import urllib.request
 from collections import deque
 from pathlib import Path
 from typing import Optional
 
-import cv2
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    print("ERROR: OpenCV or NumPy not installed.\n  pip install opencv-python numpy")
+    sys.exit(1)
+
+if typing.TYPE_CHECKING:
+    import pyvirtualcam
+    from pyvirtualcam import PixelFormat
 
 try:
     from PyQt6.QtCore import (
-        Qt, QObject, QThread, QTimer,
+        Qt, QObject, QPointF, QThread, QTimer,
         pyqtSignal, pyqtSlot,
     )
-    from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QIntValidator, QPainter, QPixmap
+    from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QIntValidator, QPainter, QPen, QPixmap, QPolygonF
     from PyQt6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
+        QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
         QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-        QSizePolicy, QSlider, QStatusBar, QVBoxLayout, QWidget,
+        QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
     )
 except ImportError:
     print("ERROR: PyQt6 not installed.\n  pip install PyQt6")
     sys.exit(1)
 
-try:
-    import pyvirtualcam
-    from pyvirtualcam import PixelFormat
-    HAS_VCAM = True
-except ImportError:
-    HAS_VCAM = False
+# Lightweight check to see if pyvirtualcam is installed without actually importing it
+HAS_VCAM = importlib.util.find_spec("pyvirtualcam") is not None
 
 try:
     from zeroconf_discovery import DiscoveryWorker, is_available as _zc_available
@@ -73,18 +80,24 @@ except ImportError:
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
 
-TARGET_FPS         = 30
-FRAME_INTERVAL     = 1.0 / TARGET_FPS          # ~33.33 ms
-PREVIEW_FPS        = 30
-PREVIEW_EVERY_N    = TARGET_FPS // PREVIEW_FPS  # emit preview every 3rd frame
-PREVIEW_W, PREVIEW_H = 480, 270                # preview downscale resolution
+__version__        = "1.2"
 
 TIMEOUT_THREAD_JOIN = 3000       # ms
 TIMEOUT_CAP_JOIN    = 3.0        # seconds
-MAX_EMPTY_STREAK    = 45         # frames
 FPS_WINDOW_SIZE     = 60         # frames for moving average
 LATENCY_GOOD_MS     = 80
 LATENCY_WARN_MS     = 250
+BATTERY_TIMER       = 30000      # ms
+
+DEBUG_MODE: bool = any(
+    arg.upper() in ("--DEBUG=ON", "--DEBUG", "-D") or arg.lower() in ("--debug=on", "--debug")
+    for arg in sys.argv
+)
+
+def debug_log(msg: str) -> None:
+    if DEBUG_MODE:
+        ts = time.strftime("%H:%M:%S")
+        print(f"[{ts}] [DEBUG] {msg}", flush=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration & Paths
@@ -118,19 +131,39 @@ _DEFAULTS: dict = {
     "preview_fps": 30,
     "preview_res": "480x270",
     "show_stats": False,
+    "show_ipv6": False,
+    "stream_codec": "h264",
+    "target_fps": 0,
 }
 
-def _load_cfg() -> dict:
+def _load_cfg(path: Path = CONFIG_FILE) -> dict:
     cfg = _DEFAULTS.copy()
-    if CONFIG_FILE.exists():
+    if path.exists():
         try:
-            loaded = json.loads(CONFIG_FILE.read_text())
+            loaded = json.loads(path.read_text())
             for k, v in _DEFAULTS.items():
-                if k in loaded and isinstance(loaded[k], type(v)):
+                if k in loaded and type(loaded[k]) is type(v):
                     cfg[k] = loaded[k]
         except Exception:
             pass
     return cfg
+
+
+def _build_stream_url(ip: str, port: str, usb_mode: bool, codec: str) -> str:
+    host = "127.0.0.1" if usb_mode else (ip.strip() or "192.168.1.100")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    p = port.strip() or "8080"
+    endpoint = "live.ts" if codec == "h264" else "video_feed"
+    return f"http://{host}:{p}/{endpoint}"
+
+
+def _remove_discovered(discovered: dict, name: str) -> bool:
+    prefix = f"{name} ["
+    stale = [k for k in discovered if k == name or k.startswith(prefix)]
+    for k in stale:
+        del discovered[k]
+    return bool(stale)
 
 
 def _save_cfg(cfg: dict) -> None:
@@ -190,11 +223,11 @@ _BACKENDS: dict[str, Optional[str]] = {
 _ROT_ANGLES = [0, 90, 180, 270]
 
 _STATUS_STYLE: dict[str, tuple[str, str]] = {
-    "connecting":   ("Connecting…",    "#eab308"),
-    "connected":    ("Connected",      "#10b981"),
-    "reconnecting": ("Reconnecting…",  "#f97316"),
-    "error":        ("Connection error", "#ef4444"),
-    "disconnected": ("Disconnected",   "#71717a"),
+    "connecting":   ("Connecting…",      "#f5a623"),
+    "connected":    ("Connected",        "#22c4a8"),
+    "reconnecting": ("Reconnecting…",    "#f5a623"),
+    "error":        ("Connection error", "#d9383e"),
+    "disconnected": ("Disconnected",     "#8e95a2"),
 }
 
 
@@ -222,14 +255,19 @@ class StreamWorker(QObject):
     latency_updated    = pyqtSignal(float)
     resolution_updated = pyqtSignal(int, int)
     status_changed     = pyqtSignal(str)
+    status_message     = pyqtSignal(str)
     error_occurred     = pyqtSignal(str)
     battery_updated    = pyqtSignal(int, bool)  # (level 0-100, is_charging)
+    fps_negotiated     = pyqtSignal(int)        # Auto-negotiated framerate (e.g. 30 or 60)
 
-    def __init__(self, url: str, backend: Optional[str]) -> None:
+    def __init__(self, url: str, backend: Optional[str], target_fps: int = 0) -> None:
         super().__init__()
         self._url     = url
         self._backend = backend
         self._running = False
+        self._auto_fps = (target_fps <= 0)
+        self.target_fps = 30 if target_fps <= 0 else target_fps
+        self.frame_interval = 1.0 / max(1, self.target_fps)
 
         # Shared capture → consumer state (GIL-atomic reference swaps)
         self._latest_frame: Optional[np.ndarray] = None
@@ -248,6 +286,18 @@ class StreamWorker(QObject):
         self._backend: Optional[str] = backend
         self._force_vcam_recreate: bool = False
 
+    @pyqtSlot(int)
+    def update_target_fps(self, fps: int) -> None:
+        """Dynamically update target FPS when auto-negotiated from phone or stream."""
+        if not self._auto_fps:
+            return  # user explicitly forced FPS, do not override
+        if fps in (15, 24, 25, 30, 50, 60, 120) and fps != self.target_fps:
+            debug_log(f"Auto-negotiating target FPS: {self.target_fps} -> {fps} FPS")
+            self.target_fps = fps
+            self.frame_interval = 1.0 / max(1, fps)
+            self._force_vcam_recreate = True
+            self.fps_negotiated.emit(fps)
+
     def set_backend(self, backend: Optional[str]) -> None:
         if self._backend != backend:
             self._backend = backend
@@ -257,32 +307,87 @@ class StreamWorker(QObject):
         self._running = False
         self._frame_event.set()  # unblock consumer if waiting
 
+    def _probe_http_stream(self, url: str) -> str:
+        """Perform a direct HTTP probe to diagnose why VideoCapture failed to open."""
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": f"PristineCam-Diagnostics/{__version__}"}
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                code = resp.getcode()
+                ct = resp.headers.get("Content-Type", "unknown")
+                chunk = resp.read(1024)
+                if len(chunk) == 0:
+                    return f"HTTP {code} ({ct}), but server sent 0 bytes (empty/stalled)"
+                has_sync = chunk[0] == 0x47 if len(chunk) > 0 else False
+                hex_preview = chunk[:16].hex()
+                return (
+                    f"HTTP {code} ({ct}), received {len(chunk)} bytes "
+                    f"({'valid TS sync 0x47' if has_sync else f'sync=0x{chunk[0]:02x}'}), hex: {hex_preview}"
+                )
+        except urllib.error.HTTPError as exc:
+            return f"HTTP Error {exc.code}: {exc.reason}"
+        except urllib.error.URLError as exc:
+            return f"Network Error: {exc.reason}"
+        except TimeoutError:
+            return "Connection timed out (no response in 3s)"
+        except Exception as exc:
+            return f"Probe error: {exc}"
+
     # ── Capture thread ────────────────────────────────────────────────────
 
     def _capture_loop(self) -> None:
         reconnect_delay = 1.0
-        cap: Optional[cv2.VideoCapture] = None
+        cap = None
         empty_streak = 0
+        is_ts = "live.ts" in self._url
+        frame_idx = 0
+
+        debug_log(f"Capture loop started for {self._url} (is_ts={is_ts})")
+
+        # MPEG-TS over HTTP: tell FFmpeg's libavformat to probe as little data
+        # as possible before starting decode.
+        # cv2.VideoCapture reads OPENCV_FFMPEG_CAPTURE_OPTIONS on open().
+        if is_ts:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+                "probesize;65536|analyzeduration;500000|fflags;nobuffer|flags;low_delay"
+            )
 
         while self._running:
             if cap is None:
+                debug_log(f"Attempting connection to {self._url}...")
                 self.status_changed.emit("connecting")
+                self.status_message.emit("Connecting to stream...")
+
+                t_open_start = time.perf_counter()
                 cap = cv2.VideoCapture(self._url, cv2.CAP_FFMPEG)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                cap.set(cv2.CAP_PROP_FOURCC,
-                        cv2.VideoWriter.fourcc(*"MJPG"))
+                if not is_ts:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 
-                if not cap.isOpened():
+                t_open_elapsed = time.perf_counter() - t_open_start
+                is_open = cap.isOpened()
+                debug_log(f"cv2.VideoCapture.isOpened() = {is_open} (took {t_open_elapsed:.3f}s)")
+
+                if not is_open:
                     cap.release()
                     cap = None
-                    self.status_changed.emit("error")
-                    time.sleep(reconnect_delay)
-                    reconnect_delay = min(reconnect_delay * 2, 16.0)
+                    probe_report = self._probe_http_stream(self._url)
+                    debug_log(f"Stream diagnostic probe: {probe_report}")
+                    if self._running:
+                        self.status_changed.emit("error")
+                        self.status_message.emit(f"Failed: {probe_report}")
+                        time.sleep(reconnect_delay)
+                        reconnect_delay = min(reconnect_delay * 2, 16.0)
                     continue
 
+                debug_log(f"Stream opened successfully! Probing initial frame...")
                 self.status_changed.emit("connected")
+                self.status_message.emit("Connected, reading stream...")
                 reconnect_delay = 1.0
                 empty_streak = 0
+                frame_idx = 0
 
             t0 = time.perf_counter()
             ok, frame = cap.read()
@@ -290,24 +395,51 @@ class StreamWorker(QObject):
 
             if not ok or frame is None:
                 empty_streak += 1
-                if empty_streak >= MAX_EMPTY_STREAK:
+                threshold = 90 if is_ts else 30
+                if empty_streak == 1 or empty_streak % 15 == 0:
+                    debug_log(f"cap.read() returned ok={ok}, frame={frame is not None} (empty streak: {empty_streak}/{threshold})")
+                    self.status_message.emit(f"Waiting for frames ({empty_streak}/{threshold})...")
+                if empty_streak > threshold:
+                    debug_log(f"Empty streak exceeded {threshold}, dropping capture and reconnecting.")
+                    self.status_message.emit("Stream stalled (no frames received). Reconnecting...")
                     cap.release()
                     cap = None
-                    self.status_changed.emit("reconnecting")
+                else:
+                    time.sleep(0.02)
                 continue
+
+            frame_idx += 1
+            if frame_idx == 1:
+                debug_log(f"First frame received! Resolution: {frame.shape[1]}x{frame.shape[0]}")
+                self.status_message.emit(f"Streaming ({frame.shape[1]}x{frame.shape[0]})")
+                if self._auto_fps and not is_ts and cap is not None:
+                    try:
+                        c_fps = cap.get(cv2.CAP_PROP_FPS)
+                        if c_fps and 15 <= c_fps <= 120:
+                            int_fps = int(round(c_fps))
+                            if int_fps in (24, 25, 30, 50, 60):
+                                self.update_target_fps(int_fps)
+                    except Exception:
+                        pass
+            elif frame_idx % 150 == 0:
+                debug_log(f"Streaming active: frame #{frame_idx}, capture_latency={(t1 - t0)*1000:.1f}ms")
 
             empty_streak = 0
             self._latest_frame = frame
             self._capture_latency = (t1 - t0) * 1000.0
             self._frame_event.set()  # wake the consumer
 
-        if cap:
+        if cap is not None:
             cap.release()
 
     # ── Consumer loop (QThread) ───────────────────────────────────────────
 
     @pyqtSlot()
     def run(self) -> None:
+        if HAS_VCAM:
+            import pyvirtualcam
+            from pyvirtualcam import PixelFormat
+
         self._running = True
 
         cam                       = None
@@ -361,7 +493,7 @@ class StreamWorker(QObject):
                         try:
                             kw: dict = {
                                 "width": ow, "height": oh,
-                                "fps": TARGET_FPS,
+                                "fps": self.target_fps,
                                 "fmt": PixelFormat.BGR,
                             }
                             if self._backend:
@@ -393,7 +525,7 @@ class StreamWorker(QObject):
                 # ── Preview (dynamic FPS, dynamic res) ───────────
                 frame_count += 1
                 if self.show_preview:
-                    preview_every_n = max(1, TARGET_FPS // self.preview_fps) if self.preview_fps > 0 else 1
+                    preview_every_n = max(1, self.target_fps // self.preview_fps) if self.preview_fps > 0 else 1
                     if frame_count % preview_every_n == 0:
                         if self.preview_w > 0 and self.preview_h > 0:
                             small = cv2.resize(
@@ -412,7 +544,7 @@ class StreamWorker(QObject):
                         ).copy()
                         self.frame_ready.emit(qimg)
 
-                # ── Pace to 30 FPS ────────────────────────────────────
+                # ── Pace to target FPS ────────────────────────────────────
                 if cam is not None and hasattr(cam, "sleep_until_next_frame"):
                     try:
                         cam.sleep_until_next_frame()
@@ -420,7 +552,7 @@ class StreamWorker(QObject):
                         pass
                 else:
                     elapsed = time.perf_counter() - t_loop
-                    sleep_for = FRAME_INTERVAL - elapsed
+                    sleep_for = self.frame_interval - elapsed
                     if sleep_for > 0:
                         time.sleep(sleep_for)
 
@@ -429,24 +561,29 @@ class StreamWorker(QObject):
         finally:
             self._running = False
             self._frame_event.set()  # unblock capture if it's setting
-            cap_thread.join(timeout=TIMEOUT_CAP_JOIN)
             _vcam_close(cam)
+            cap_thread.join(timeout=TIMEOUT_CAP_JOIN)
             self.status_changed.emit("disconnected")
 
     # ── Transform helper ──────────────────────────────────────────────────
 
     def _apply_transforms(self, frame: np.ndarray) -> np.ndarray:
         if self.mirror_h:
-            frame = cv2.flip(frame, 1)
+            frame = frame[:, ::-1, :]
         if self.mirror_v:
-            frame = cv2.flip(frame, 0)
+            frame = frame[::-1, :, :]
+            
         r = self.rotation
         if r == 90:
-            frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+            frame = np.rot90(frame, k=-1)
         elif r == 180:
-            frame = cv2.rotate(frame, cv2.ROTATE_180)
+            frame = np.rot90(frame, k=-2)
         elif r == 270:
-            frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            frame = np.rot90(frame, k=1)
+            
+        if not frame.flags.c_contiguous:
+            frame = np.ascontiguousarray(frame)
+            
         return frame
 
 
@@ -462,10 +599,76 @@ def _vcam_close(cam) -> None:
 # Custom widgets
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _make_icon(kind: str, color: str = "#8e95a2") -> QIcon:
+    """Draw crisp 16x16 monochrome vector icons for secondary controls."""
+    px = QPixmap(16, 16)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == "scan":
+        p.drawEllipse(QPointF(7.0, 7.0), 4.2, 4.2)
+        p.drawLine(QPointF(10.2, 10.2), QPointF(13.8, 13.8))
+    elif kind == "mirror_h":
+        p.drawLine(QPointF(8.0, 2.5), QPointF(8.0, 13.5))
+        p.drawPolygon(QPolygonF([QPointF(2.5, 8.0), QPointF(6.0, 4.8), QPointF(6.0, 11.2)]))
+        p.drawPolygon(QPolygonF([QPointF(13.5, 8.0), QPointF(10.0, 4.8), QPointF(10.0, 11.2)]))
+    elif kind == "mirror_v":
+        p.drawLine(QPointF(2.5, 8.0), QPointF(13.5, 8.0))
+        p.drawPolygon(QPolygonF([QPointF(8.0, 2.5), QPointF(4.8, 6.0), QPointF(11.2, 6.0)]))
+        p.drawPolygon(QPolygonF([QPointF(8.0, 13.5), QPointF(4.8, 10.0), QPointF(11.2, 10.0)]))
+    elif kind == "settings":
+        for y, x in ((4.0, 10.0), (8.0, 5.5), (12.0, 10.5)):
+            p.drawLine(QPointF(2.5, y), QPointF(13.5, y))
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(x, y), 1.6, 1.6)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+    p.end()
+    return QIcon(px)
+
+
+class _ComboBox(QComboBox):
+    """QComboBox with a crisp custom-drawn downward chevron."""
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = "#8e95a2" if self.isEnabled() else "#5c6370"
+        p.setPen(QPen(QColor(color), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0 + 1.0
+        p.drawLine(QPointF(cx - 4.0, cy - 2.2), QPointF(cx, cy + 2.0))
+        p.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 4.0, cy - 2.2))
+        p.end()
+
+
+class _CheckBox(QCheckBox):
+    """QCheckBox with a dark vector checkmark inside its checked indicator."""
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        r = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#081412"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        x, y, w, h = r.x(), r.y(), r.width(), r.height()
+        p.drawLine(QPointF(x + w * 0.24, y + h * 0.53), QPointF(x + w * 0.43, y + h * 0.72))
+        p.drawLine(QPointF(x + w * 0.43, y + h * 0.72), QPointF(x + w * 0.77, y + h * 0.30))
+        p.end()
+
+
 class PreviewWidget(QWidget):
     """
-    Aspect-ratio-preserving live frame viewer.
-    Shows a 'NO SIGNAL' placeholder when no stream is active.
+    Aspect-ratio-preserving live frame viewer with optical viewfinder framing.
     """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -476,6 +679,14 @@ class PreviewWidget(QWidget):
         )
         self.setMinimumSize(320, 240)
         self._px: Optional[QPixmap] = None
+        self._empty_title = "Camera offline"
+        self._empty_sub   = "Start streaming on your phone, then click Connect"
+
+    def set_empty_state(self, title: str, subtitle: str) -> None:
+        self._empty_title = title
+        self._empty_sub   = subtitle
+        if self._px is None:
+            self.update()
 
     def set_frame(self, img: QImage) -> None:
         self._px = QPixmap.fromImage(img)
@@ -487,13 +698,14 @@ class PreviewWidget(QWidget):
 
     def paintEvent(self, _):  # type: ignore[override]
         p = QPainter(self)
-        p.setRenderHints(
-            QPainter.RenderHint.Antialiasing |
-            QPainter.RenderHint.SmoothPixmapTransform,
-        )
-        p.fillRect(self.rect(), QColor("#0c0d10"))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        if self._px and not self._px.isNull():
+        rect = self.rect().adjusted(0, 0, -1, -1)
+        p.fillRect(self.rect(), QColor("#08090b"))
+
+        has_frame = bool(self._px and not self._px.isNull())
+        if has_frame and self._px is not None:
             scaled = self._px.scaled(
                 self.size(),
                 Qt.AspectRatioMode.KeepAspectRatio,
@@ -505,80 +717,85 @@ class PreviewWidget(QWidget):
         else:
             self._draw_placeholder(p)
 
+        border_color = QColor("#22c4a8") if has_frame else QColor("#262b34")
+        if has_frame:
+            border_color.setAlpha(140)
+        p.setPen(QPen(border_color, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, 10, 10)
         p.end()
 
     def _draw_placeholder(self, p: QPainter) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#09090b"))
-        p.drawRect(self.rect())
-        
-        f1 = QFont()
-        f1.setPointSize(14)
-        f1.setWeight(QFont.Weight.DemiBold)
+        pad, arm = 22, 20
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#262b34"), 1.5))
+        for cx, cy, dx, dy in (
+            (pad, pad, arm, arm),
+            (w - pad, pad, -arm, arm),
+            (pad, h - pad, arm, -arm),
+            (w - pad, h - pad, -arm, -arm),
+        ):
+            p.drawLine(cx, cy, cx + dx, cy)
+            p.drawLine(cx, cy, cx, cy + dy)
+
+        f1 = QFont("Segoe UI", 13, QFont.Weight.DemiBold)
         p.setFont(f1)
-        p.setPen(QColor("#71717a"))
+        p.setPen(QColor("#eceef2"))
         p.drawText(
-            self.rect(),
+            self.rect().adjusted(24, -14, -24, 0),
             Qt.AlignmentFlag.AlignCenter,
-            "NO SIGNAL"
+            self._empty_title
         )
-        
-        f2 = QFont()
-        f2.setPointSize(10)
+
+        f2 = QFont("Segoe UI", 10)
         p.setFont(f2)
-        p.setPen(QColor("#52525b"))
+        p.setPen(QColor("#8e95a2"))
         p.drawText(
-            self.rect().adjusted(0, 40, 0, 0),
-            Qt.AlignmentFlag.AlignCenter,
-            "Open PristineCam on your phone, then tap Connect"
+            self.rect().adjusted(24, 26, -24, 0),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            self._empty_sub
         )
-
-
-class _Div(QFrame):
-    """Thin horizontal divider line."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFrameShape(QFrame.Shape.HLine)
-        self.setFixedHeight(1)
-        self.setStyleSheet("background:#22252e; border:none;")
 
 
 class _SectionLabel(QLabel):
-    """Small all-caps section heading."""
+    """Clean sentence-case section heading."""
 
     def __init__(self, text: str) -> None:
-        super().__init__(text.upper())
+        super().__init__(text)
         self.setStyleSheet(
-            "color:#71717a; font-size:11px; font-weight:700;"
-            "letter-spacing:1px; background:transparent; padding-top:8px;"
+            "color:#8e95a2; font-size:12px; font-weight:600;"
+            "background:transparent; padding-top:4px;"
         )
 
 
 class _StatRow(QWidget):
-    """Label → value display row used in the status panel."""
+    """Label -> right-aligned value display row used in the telemetry panel."""
 
     def __init__(self, key: str, value: str = "—") -> None:
         super().__init__()
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 4, 0, 4)
-        lay.setSpacing(12)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(10)
 
         self._key_lbl = QLabel(key)
-        self._key_lbl.setFixedWidth(82)
-        self._key_lbl.setStyleSheet("color:#a1a1aa; font-size:12px; background:transparent;")
+        self._key_lbl.setStyleSheet("color:#8e95a2; font-size:12px; background:transparent;")
 
         self._val_lbl = QLabel(value)
-        self._val_lbl.setStyleSheet("color:#f4f4f5; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace; font-weight:500; background:transparent;")
+        self._val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._val_lbl.setStyleSheet(
+            "color:#eceef2; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace;"
+            "font-weight:500; background:transparent;"
+        )
 
         lay.addWidget(self._key_lbl)
-        lay.addWidget(self._val_lbl)
         lay.addStretch()
+        lay.addWidget(self._val_lbl)
 
-    def set_text(self, text: str, color: str = "#f4f4f5") -> None:
+    def set_text(self, text: str, color: str = "#eceef2") -> None:
         self._val_lbl.setText(text)
         self._val_lbl.setStyleSheet(
-            f"color:{color}; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace; font-weight:500; background:transparent;"
+            f"color:{color}; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace;"
+            "font-weight:500; background:transparent;"
         )
 
 
@@ -592,39 +809,68 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self.setWindowTitle("Settings")
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(400)
         
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(16)
         
         form = QFormLayout()
+        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(14)
         
         # Preview FPS
-        self.fps_cb = QComboBox()
+        self.fps_cb = _ComboBox()
         self.fps_cb.addItems(["5 FPS", "10 FPS", "15 FPS", "30 FPS (Match stream)"])
         self.fps_cb.setToolTip("Lower FPS reduces CPU usage.")
         form.addRow("Preview FPS:", self.fps_cb)
         
         # Preview Resolution
-        self.res_cb = QComboBox()
+        self.res_cb = _ComboBox()
         self.res_cb.addItems(["480×270", "640×360", "960×540", "Native / Source"])
         self.res_cb.setToolTip("Lower resolution increases performance.")
         form.addRow("Preview Res:", self.res_cb)
         
         # Virtual Camera Backend
-        self.backend_cb = QComboBox()
+        self.backend_cb = _ComboBox()
         for label in _BACKENDS:
             self.backend_cb.addItem(label)
         self.backend_cb.setToolTip("Select virtual camera backend driver.")
         form.addRow("VCam Backend:", self.backend_cb)
         
+        # Stream Codec
+        self.codec_cb = _ComboBox()
+        self.codec_cb.addItems(["H.264 Hardware (Fastest)", "MJPEG (Legacy)"])
+        self.codec_cb.setToolTip("Video stream codec. H.264 uses hardware acceleration on both phone and PC.")
+        form.addRow("Stream Codec:", self.codec_cb)
+
+        # Target Framerate
+        self.target_fps_cb = _ComboBox()
+        self.target_fps_cb.addItems(["Auto (Match phone stream)", "30 FPS (Force)", "60 FPS (Force)"])
+        self.target_fps_cb.setToolTip("Stream and virtual camera framerate. 'Auto' dynamically synchronizes with the phone.")
+        form.addRow("Target FPS:", self.target_fps_cb)
+
         # Show Stats
-        self.stats_chk = QCheckBox("Show Performance Stats")
+        self.stats_chk = _CheckBox("Show Performance Stats")
         self.stats_chk.setToolTip("Toggle visibility of FPS, Latency, and Resolution.")
         form.addRow("", self.stats_chk)
+
+        self.ipv6_chk = _CheckBox("Show IPv6 connections")
+        self.ipv6_chk.setToolTip("Include IPv6 addresses in discovered devices list.")
+        form.addRow("", self.ipv6_chk)
 
         lay.addLayout(form)
 
         bbox = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = bbox.button(QDialogButtonBox.StandardButton.Ok)
+        cancel_btn = bbox.button(QDialogButtonBox.StandardButton.Cancel)
+        if ok_btn:
+            ok_btn.setObjectName("PrimaryBtn")
+            ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ok_btn.setMinimumWidth(84)
+        if cancel_btn:
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel_btn.setMinimumWidth(84)
         bbox.accepted.connect(self.accept)
         bbox.rejected.connect(self.reject)
         lay.addWidget(bbox)
@@ -639,7 +885,17 @@ class SettingsDialog(QDialog):
         self.res_cb.setCurrentIndex(idx)
 
         self.backend_cb.setCurrentIndex(cfg.get("backend_idx", 0))
+        codec = cfg.get("stream_codec", "h264")
+        self.codec_cb.setCurrentIndex(0 if codec == "h264" else 1)
+        target_fps = cfg.get("target_fps", 0)
+        if target_fps == 60:
+            self.target_fps_cb.setCurrentIndex(2)
+        elif target_fps == 30:
+            self.target_fps_cb.setCurrentIndex(1)
+        else:
+            self.target_fps_cb.setCurrentIndex(0)
         self.stats_chk.setChecked(cfg.get("show_stats", False))
+        self.ipv6_chk.setChecked(cfg.get("show_ipv6", False))
 
     def accept(self):
         fps_val = [5, 10, 15, 30][self.fps_cb.currentIndex()]
@@ -649,7 +905,11 @@ class SettingsDialog(QDialog):
         self.cfg["preview_res"] = res_val
 
         self.cfg["backend_idx"] = self.backend_cb.currentIndex()
+        self.cfg["stream_codec"] = "h264" if self.codec_cb.currentIndex() == 0 else "mjpeg"
+        fps_choice = self.target_fps_cb.currentIndex()
+        self.cfg["target_fps"] = 0 if fps_choice == 0 else (30 if fps_choice == 1 else 60)
         self.cfg["show_stats"] = self.stats_chk.isChecked()
+        self.cfg["show_ipv6"] = self.ipv6_chk.isChecked()
         super().accept()
 
 
@@ -673,7 +933,7 @@ class MainWindow(QMainWindow):
         # Battery polling — fires every 30 s while connected
         self._status_url: str = ""
         self._battery_timer = QTimer(self)
-        self._battery_timer.setInterval(30_000)
+        self._battery_timer.setInterval(BATTERY_TIMER)
         self._battery_timer.timeout.connect(self._poll_battery)
 
         self._build_ui()
@@ -689,7 +949,10 @@ class MainWindow(QMainWindow):
     # ── UI construction ──────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("PristineCam")
+        title = f"PristineCam v{__version__}"
+        if DEBUG_MODE:
+            title += "  [DEBUG MODE]"
+        self.setWindowTitle(title)
         self.setMinimumSize(945, 630)
         self.resize(1344, 756)
 
@@ -708,17 +971,23 @@ class MainWindow(QMainWindow):
         # App header
         hdr = QWidget()
         hdr_lay = QHBoxLayout(hdr)
-        hdr_lay.setContentsMargins(0, 0, 0, 14)
-        hdr_lay.setSpacing(8)
-        _dot = QLabel("●")
-        _dot.setStyleSheet("color:#12b886; font-size:9px; padding-top:3px;")
+        hdr_lay.setContentsMargins(0, 0, 0, 12)
+        hdr_lay.setSpacing(10)
+        self._hdr_dot = QLabel("●")
+        self._hdr_dot.setStyleSheet("color:#22c4a8; font-size:10px;")
         _name = QLabel("PristineCam")
         _name.setStyleSheet(
-            "font-size:17px; font-weight:700; color:#dde0e8; letter-spacing:-0.4px;"
+            "font-size:18px; font-weight:600; color:#eceef2; letter-spacing:-0.4px;"
         )
-        hdr_lay.addWidget(_dot)
+        self._hdr_badge = QLabel("Standby")
+        self._hdr_badge.setStyleSheet(
+            "background:#15181e; border:1px solid #262b34; border-radius:6px;"
+            "padding:4px 10px; color:#8e95a2; font-size:11px; font-weight:600;"
+        )
+        hdr_lay.addWidget(self._hdr_dot)
         hdr_lay.addWidget(_name)
         hdr_lay.addStretch()
+        hdr_lay.addWidget(self._hdr_badge)
         left_lay.addWidget(hdr)
 
         self._preview = PreviewWidget()
@@ -727,10 +996,10 @@ class MainWindow(QMainWindow):
         # ── Right: controls ──────────────────────────────────────────────
         right = QWidget()
         right.setObjectName("CtrlPanel")
-        right.setFixedWidth(280)
+        right.setFixedWidth(308)
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(20, 24, 20, 24)
-        right_lay.setSpacing(12)
+        right_lay.setContentsMargins(20, 20, 20, 20)
+        right_lay.setSpacing(10)
 
         # ··· Connection ·················································
         right_lay.addWidget(_SectionLabel("Connection"))
@@ -745,12 +1014,12 @@ class MainWindow(QMainWindow):
         self._port = QLineEdit()
         self._port.setValidator(QIntValidator(1, 65535))
         self._port.setPlaceholderText("8080")
-        self._port.setMaximumWidth(60)
+        self._port.setMaximumWidth(64)
         ip_port_lay.addWidget(self._port, stretch=1)
         right_lay.addLayout(ip_port_lay)
         # Auto-discovery row — only built when zeroconf is available
         if HAS_ZEROCONF:
-            self._discover_cb = QComboBox()
+            self._discover_cb = _ComboBox()
             self._discover_cb.setPlaceholderText("Found devices will appear here")
             self._discover_cb.setToolTip("PristineCam devices found on your network — select one to connect instantly")
             self._discover_cb.currentIndexChanged.connect(self._on_discover_selected)
@@ -758,12 +1027,13 @@ class MainWindow(QMainWindow):
             right_lay.addWidget(self._discover_cb)
 
             self._scan_btn = QPushButton("Scan for devices")
+            self._scan_btn.setIcon(_make_icon("scan", "#eceef2"))
             self._scan_btn.setToolTip("Restart mDNS scan for PristineCam devices on the local network")
             self._scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self._scan_btn.clicked.connect(self._rescan_devices)
             right_lay.addWidget(self._scan_btn)
 
-        self._usb = QCheckBox("USB Mode (ADB port-forward)")
+        self._usb = _CheckBox("USB mode (ADB)")
         self._usb.setToolTip("Use ADB over USB instead of Wi-Fi for lower latency.")
         self._usb.toggled.connect(self._on_usb_toggled)
         right_lay.addWidget(self._usb)
@@ -774,32 +1044,33 @@ class MainWindow(QMainWindow):
         self._conn_btn.clicked.connect(self._toggle_connection)
         right_lay.addWidget(self._conn_btn)
         
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
-        # ··· Status ·····················································
-        right_lay.addWidget(_SectionLabel("Status"))
-        self._s_state   = _StatRow("State",      "Disconnected")
+        # ··· Telemetry ··················································
+        right_lay.addWidget(_SectionLabel("Telemetry"))
         self._s_fps     = _StatRow("FPS",        "—")
         self._s_lat     = _StatRow("Latency",    "—")
         self._s_res     = _StatRow("Resolution", "—")
         self._s_battery = _StatRow("Battery",    "—")
-        for w in (self._s_state, self._s_fps, self._s_lat, self._s_res, self._s_battery):
+        for w in (self._s_fps, self._s_lat, self._s_res, self._s_battery):
             right_lay.addWidget(w)
 
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
-        # ··· Transform ··················································
-        right_lay.addWidget(_SectionLabel("Transform"))
+        # ··· Framing ····················································
+        right_lay.addWidget(_SectionLabel("Framing"))
         
         mir_lay = QHBoxLayout()
         mir_lay.setContentsMargins(0, 0, 0, 0)
         mir_lay.setSpacing(8)
         self._flip_h = QPushButton("Mirror H")
         self._flip_h.setCheckable(True)
+        self._flip_h.setIcon(_make_icon("mirror_h", "#8e95a2"))
         self._flip_h.setCursor(Qt.CursorShape.PointingHandCursor)
         self._flip_h.toggled.connect(self._on_flip_h)
         self._flip_v = QPushButton("Mirror V")
         self._flip_v.setCheckable(True)
+        self._flip_v.setIcon(_make_icon("mirror_v", "#8e95a2"))
         self._flip_v.setCursor(Qt.CursorShape.PointingHandCursor)
         self._flip_v.toggled.connect(self._on_flip_v)
         mir_lay.addWidget(self._flip_h)
@@ -810,47 +1081,39 @@ class MainWindow(QMainWindow):
         rot_lay.setContentsMargins(0, 0, 0, 0)
         rot_lay.setSpacing(8)
         rot_lbl = QLabel("Rotate")
-        rot_lbl.setStyleSheet("color:#a1a1aa; font-size:13px;")
+        rot_lbl.setStyleSheet("color:#8e95a2; font-size:12px;")
         rot_lay.addWidget(rot_lbl)
-        self._rot = QComboBox()
+        self._rot = _ComboBox()
         self._rot.addItems(["0°", "90°", "180°", "270°"])
         self._rot.currentIndexChanged.connect(self._on_rotation)
         rot_lay.addWidget(self._rot, stretch=1)
         right_lay.addLayout(rot_lay)
 
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
         # ··· Display & Output ·············································
         right_lay.addWidget(_SectionLabel("Output"))
         
-        self._preview_chk = QCheckBox("Show Preview")
+        self._preview_chk = _CheckBox("Show preview")
         self._preview_chk.setChecked(True)
         self._preview_chk.toggled.connect(self._on_preview_toggled)
         right_lay.addWidget(self._preview_chk)
 
         self._settings_btn = QPushButton("Settings")
+        self._settings_btn.setIcon(_make_icon("settings", "#eceef2"))
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._settings_btn.clicked.connect(self._open_settings)
         right_lay.addWidget(self._settings_btn)
 
         if not HAS_VCAM:
-            vcam_warn = QLabel("⚠ pyvirtualcam not installed")
-            vcam_warn.setStyleSheet("color:#ef4444; font-size:12px; padding:2px 0;")
+            vcam_warn = QLabel("pyvirtualcam not installed")
+            vcam_warn.setStyleSheet("color:#d9383e; font-size:12px; padding:2px 0;")
             right_lay.addWidget(vcam_warn)
 
         right_lay.addStretch()
 
-        footer = QLabel("No telemetry · Local only · Open source")
-        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footer.setStyleSheet("color:#52525b; font-size:11px; padding-top:4px;")
-        right_lay.addWidget(footer)
-
         root_lay.addWidget(left, stretch=1)
         root_lay.addWidget(right)
-
-        # Status bar
-        sb = QStatusBar()
-        self.setStatusBar(sb)
 
     # ── Settings persistence ─────────────────────────────────────────────
 
@@ -899,8 +1162,11 @@ class MainWindow(QMainWindow):
                     data = json.loads(resp.read())
                 level    = int(data.get("battery", -1))
                 charging = bool(data.get("charging", False))
+                phone_fps = int(data.get("fps", 0))
                 if worker is self._worker:   # still the same session
                     worker.battery_updated.emit(level, charging)
+                    if phone_fps > 0:
+                        worker.update_target_fps(phone_fps)
             except Exception:
                 pass  # silently ignore network errors during poll
 
@@ -913,11 +1179,11 @@ class MainWindow(QMainWindow):
         symbol = " (Charging)" if charging else ""
         # Color: green ≥50, orange ≥20, red <20
         if level >= 50:
-            color = "#10b981"
+            color = "#22c4a8"
         elif level >= 20:
-            color = "#f97316"
+            color = "#f5a623"
         else:
-            color = "#ef4444"
+            color = "#d9383e"
         self._s_battery.set_text(f"{level}%{symbol}", color=color)
 
     # ── mDNS Discovery ───────────────────────────────────────────────
@@ -932,7 +1198,7 @@ class MainWindow(QMainWindow):
             self._discovery.device_lost.connect(self._on_device_lost)
             self._discovery.start()
         except Exception as exc:
-            self.statusBar().showMessage(f"Discovery unavailable: {exc}", 5000)
+            debug_log(f"Discovery unavailable: {exc}")
 
     def _rescan_devices(self) -> None:
         """Stop and restart the mDNS scanner (triggered by the Scan button)."""
@@ -962,23 +1228,34 @@ class MainWindow(QMainWindow):
 
     def _on_device_lost(self, name: str) -> None:
         """Slot — called on main thread via Qt queued connection."""
-        self._discovered.pop(name, None)
-        self._refresh_device_dropdown()
+        if _remove_discovered(self._discovered, name):
+            self._refresh_device_dropdown()
 
     def _refresh_device_dropdown(self) -> None:
         if not HAS_ZEROCONF:
             return
+            
+        show_ipv6 = self._cfg.get("show_ipv6", False)
+        
         cb = self._discover_cb
         cb.blockSignals(True)
         cb.clear()
+        
+        added = 0
         if self._discovered:
             for name, (host, port) in self._discovered.items():
-                # Show short label — strip the service-type suffix for readability
+                if not show_ipv6 and ":" in host:
+                    continue
+                    
+                # Show short label
                 short = name.replace("._pristinecam._tcp.local.", "")
-                label = f"{short}  ({host}:{port})"
+                short = short.split(" [")[0]
+                label = f"{short} ({host})"
                 cb.addItem(label, (host, port))
+                added += 1
+                
             cb.setCurrentIndex(-1)   # nothing pre-selected
-            cb.setVisible(True)
+            cb.setVisible(added > 0)
         else:
             cb.setVisible(False)
         cb.blockSignals(False)
@@ -1005,6 +1282,7 @@ class MainWindow(QMainWindow):
             self._persist_settings()
             self._apply_settings_to_worker()
             self._apply_stats_visibility()
+            self._refresh_device_dropdown()
 
     def _apply_settings_to_worker(self) -> None:
         if not self._worker:
@@ -1038,10 +1316,12 @@ class MainWindow(QMainWindow):
     # ── Connection control ────────────────────────────────────────────────
 
     def _stream_url(self) -> str:
-        ip   = "127.0.0.1" if self._usb.isChecked() else (
-               self._ip.text().strip() or "192.168.1.100")
-        port = self._port.text().strip() or "8080"
-        return f"http://{ip}:{port}/video_feed"
+        return _build_stream_url(
+            self._ip.text(),
+            self._port.text(),
+            self._usb.isChecked(),
+            self._cfg.get("stream_codec", "h264"),
+        )
 
     def _toggle_connection(self) -> None:
         if self._connected:
@@ -1061,15 +1341,19 @@ class MainWindow(QMainWindow):
             if not ok:
                 QMessageBox.critical(self, "ADB Error", msg)
                 return
-            self.statusBar().showMessage(f"✔  {msg}", 4000)
+
+        host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+        self._preview.set_empty_state(f"Connecting to {host}…", "Waiting for video stream")
 
         b_idx = self._cfg.get("backend_idx", 0)
         b_keys = list(_BACKENDS.keys())
         backend_val = _BACKENDS[b_keys[b_idx]] if b_idx < len(b_keys) else None
 
+        target_fps = self._cfg.get("target_fps", 30)
         self._worker = StreamWorker(
             url=self._stream_url(),
             backend=backend_val,
+            target_fps=target_fps,
         )
         self._worker.mirror_h     = self._flip_h.isChecked()
         self._worker.mirror_v     = self._flip_v.isChecked()
@@ -1080,29 +1364,34 @@ class MainWindow(QMainWindow):
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
 
         self._worker.frame_ready.connect(self._preview.set_frame)
         self._worker.fps_updated.connect(self._on_fps)
         self._worker.latency_updated.connect(self._on_latency)
         self._worker.resolution_updated.connect(self._on_resolution)
         self._worker.status_changed.connect(self._on_status)
+        self._worker.status_message.connect(self._on_status_message)
         self._worker.error_occurred.connect(self._on_error)
         self._worker.battery_updated.connect(self._on_battery_updated)
+        self._worker.fps_negotiated.connect(self._on_fps_negotiated)
 
-        # Derive /status URL from the stream URL (replace /video_feed with /status)
-        self._status_url = self._stream_url().replace("/video_feed", "/status")
+        # Derive /status URL from the stream URL
+        self._status_url = self._stream_url().replace("/live.ts", "/status").replace("/video_feed", "/status")
 
         self._thread.start()
         self._connected = True
         self._set_ui_connected(True)
+        QTimer.singleShot(300, self._poll_battery)
 
     def _do_disconnect(self) -> None:
         self._connected = False
         if self._worker:
+            self._worker.blockSignals(True)
             self._worker.stop()
         if self._thread:
             self._thread.quit()
-            self._thread.wait(TIMEOUT_THREAD_JOIN)
         self._worker = None
         self._thread = None
         if self._usb.isChecked():
@@ -1111,9 +1400,12 @@ class MainWindow(QMainWindow):
                 _adb_remove_forward(port)
             except ValueError:
                 pass
+        self._preview.set_empty_state(
+            "Camera offline",
+            "Start streaming on your phone, then click Connect",
+        )
         self._preview.clear_frame()
         self._set_ui_connected(False)
-        self._s_state.set_text("Disconnected", "#71717a")
         for row in (self._s_fps, self._s_lat, self._s_res):
             row.set_text("—")
 
@@ -1125,32 +1417,70 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(float)
     def _on_latency(self, v: float) -> None:
-        color = "#10b981" if v < LATENCY_GOOD_MS else "#eab308" if v < LATENCY_WARN_MS else "#ef4444"
+        color = "#22c4a8" if v < LATENCY_GOOD_MS else "#f5a623" if v < LATENCY_WARN_MS else "#d9383e"
         self._s_lat.set_text(f"{v:.0f} ms", color)
 
     @pyqtSlot(int, int)
     def _on_resolution(self, w: int, h: int) -> None:
         self._s_res.set_text(f"{w} × {h}")
+        if self._connected:
+            self._hdr_badge.setText(f"Live {w}×{h}")
 
     @pyqtSlot(str)
     def _on_status(self, state: str) -> None:
-        label, color = _STATUS_STYLE.get(state, ("Unknown", "#71717a"))
-        self._s_state.set_text(f"● {label}", color)
+        label, color = _STATUS_STYLE.get(state, ("Unknown", "#8e95a2"))
+        self._hdr_dot.setStyleSheet(
+            f"color:{'#d9383e' if state == 'connected' else color}; font-size:10px;"
+        )
+        if state != "connected":
+            self._hdr_badge.setText(label)
+            self._hdr_badge.setStyleSheet(
+                f"background:#15181e; border:1px solid #262b34; border-radius:6px;"
+                f"padding:4px 10px; color:{color}; font-size:11px; font-weight:600;"
+            )
+            host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+            if state == "connecting":
+                self._preview.set_empty_state(f"Connecting to {host}…", "Waiting for video stream")
+            elif state == "reconnecting":
+                self._preview.set_empty_state(f"Reconnecting to {host}…", "Stream interrupted")
+        else:
+            self._hdr_badge.setText(label)
+            self._hdr_badge.setStyleSheet(
+                "background:#0e3832; border:1px solid #22c4a8; border-radius:6px;"
+                "padding:4px 10px; color:#22c4a8; font-size:11px; font-weight:600;"
+            )
+            self._preview.set_empty_state(
+                "Preview paused",
+                "Virtual camera is active — check Show preview to monitor",
+            )
 
         if state == "disconnected" and self._connected:
             self._do_disconnect()
 
     @pyqtSlot(str)
+    def _on_status_message(self, msg: str) -> None:
+        debug_log(msg)
+        if msg.startswith("Failed:") or "stalled" in msg.lower():
+            host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+            self._preview.set_empty_state(f"Connecting to {host}…", msg)
+
+    @pyqtSlot(str)
     def _on_error(self, msg: str) -> None:
-        self.statusBar().showMessage(f"⚠  {msg}", 6000)
+        debug_log(f"Error: {msg}")
+
+    @pyqtSlot(int)
+    def _on_fps_negotiated(self, fps: int) -> None:
+        debug_log(f"Stream framerate auto-negotiated: {fps} FPS")
 
     # ── Real-time control slots ───────────────────────────────────────────
 
     def _on_flip_h(self, v: bool) -> None:
+        self._flip_h.setIcon(_make_icon("mirror_h", "#22c4a8" if v else "#8e95a2"))
         if self._worker:
             self._worker.mirror_h = v
 
     def _on_flip_v(self, v: bool) -> None:
+        self._flip_v.setIcon(_make_icon("mirror_v", "#22c4a8" if v else "#8e95a2"))
         if self._worker:
             self._worker.mirror_v = v
 
@@ -1177,15 +1507,21 @@ class MainWindow(QMainWindow):
             self._conn_btn.setText("Disconnect")
             self._conn_btn.setStyleSheet(
                 "QPushButton#ConnBtn {"
-                "  background:#ef4444; border:none; color:#ffffff;"
-                "  font-size:14px; font-weight:600; min-height:36px; border-radius:6px;"
+                "  background:#d9383e; border:none; color:#ffffff;"
+                "  font-size:14px; font-weight:600; min-height:38px; border-radius:8px;"
                 "}"
-                "QPushButton#ConnBtn:hover { background:#dc2626; }"
-                "QPushButton#ConnBtn:pressed { background:#b91c1c; }"
+                "QPushButton#ConnBtn:hover { background:#e0484e; }"
+                "QPushButton#ConnBtn:pressed { background:#b92b30; }"
             )
         else:
             self._conn_btn.setText("Connect")
             self._conn_btn.setStyleSheet("")
+            self._hdr_dot.setStyleSheet("color:#22c4a8; font-size:10px;")
+            self._hdr_badge.setText("Standby")
+            self._hdr_badge.setStyleSheet(
+                "background:#15181e; border:1px solid #262b34; border-radius:6px;"
+                "padding:4px 10px; color:#8e95a2; font-size:11px; font-weight:600;"
+            )
 
         for w in (self._ip, self._port, self._usb, self._settings_btn):
             w.setEnabled(not connected)
@@ -1239,143 +1575,265 @@ class MainWindow(QMainWindow):
 _QSS = """
 /* ─ Base ─────────────────────────────────────────────────────────── */
 QMainWindow, QDialog, QWidget {
-    background: #09090b;
-    color: #f4f4f5;
+    background: #0d0f12;
+    color: #eceef2;
     font-family: "Segoe UI", "Inter", "SF Pro Text", Helvetica, Arial, sans-serif;
     font-size: 13px;
 }
 
 /* ─ Controls panel ───────────────────────────────────────────────── */
 #CtrlPanel {
-    background: #121316;
-    border-left: 1px solid #27272a;
+    background: #15181e;
+    border-left: 1px solid #262b34;
 }
 
-/* ─ Cards / Groups ───────────────────────────────────────────────── */
-QFrame#Card {
-    background: #18181b;
-    border: 1px solid #27272a;
-    border-radius: 8px;
-}
+/* ─ Labels ───────────────────────────────────────────────────────── */
 QLabel {
-    color: #a1a1aa;
+    color: #8e95a2;
     background: transparent;
 }
 
 /* ─ Inputs ───────────────────────────────────────────────────────── */
 QLineEdit {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #0d0f12;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 6px 10px;
-    color: #f4f4f5;
-    selection-background-color: #3b82f6;
+    color: #eceef2;
+    selection-background-color: #169e88;
     min-height: 22px;
 }
-QLineEdit:focus { border-color: #3b82f6; }
-QLineEdit:disabled { color: #71717a; background: #18181b; }
+QLineEdit:focus { border-color: #22c4a8; }
+QLineEdit:disabled { color: #5c6370; background: #101216; }
 
 /* ─ Combo boxes ──────────────────────────────────────────────────── */
 QComboBox {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #0d0f12;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 6px 10px;
-    color: #f4f4f5;
+    color: #eceef2;
     min-height: 22px;
 }
-QComboBox:hover { border-color: #52525b; }
-QComboBox:disabled { color: #71717a; }
-QComboBox::drop-down { border: none; width: 24px; }
+QComboBox:hover { border-color: #3a414e; }
+QComboBox:disabled { color: #5c6370; }
+QComboBox::drop-down { border: none; width: 26px; }
 QComboBox::down-arrow {
+    image: none;
     width: 0; height: 0;
-    border-left:  4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top:   5px solid #a1a1aa;
-    margin-right: 8px;
 }
 QComboBox QAbstractItemView {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    selection-background-color: #3b82f6;
-    selection-color: #fff;
-    color: #f4f4f5;
+    background: #15181e;
+    border: 1px solid #262b34;
+    selection-background-color: #0e3832;
+    selection-color: #22c4a8;
+    color: #eceef2;
     outline: none;
-    padding: 2px;
+    padding: 4px;
 }
 
 /* ─ Checkboxes ───────────────────────────────────────────────────── */
-QCheckBox { color: #f4f4f5; spacing: 8px; font-size: 13px; background: transparent; }
+QCheckBox { color: #eceef2; spacing: 8px; font-size: 13px; background: transparent; }
 QCheckBox::indicator {
-    width: 18px; height: 18px;
-    border-radius: 4px;
-    border: 1px solid #3f3f46;
-    background: #18181b;
+    width: 17px; height: 17px;
+    border-radius: 5px;
+    border: 1px solid #353b47;
+    background: #0d0f12;
 }
-QCheckBox::indicator:hover { border-color: #52525b; }
-QCheckBox::indicator:checked { background: #3b82f6; border-color: #3b82f6; }
-QCheckBox::indicator:disabled { background: #09090b; border-color: #27272a; }
-QCheckBox:disabled { color: #52525b; }
+QCheckBox::indicator:hover { border-color: #22c4a8; }
+QCheckBox::indicator:checked { background: #22c4a8; border-color: #22c4a8; }
+QCheckBox::indicator:disabled { background: #0d0f12; border-color: #262b34; }
+QCheckBox:disabled { color: #5c6370; }
 
 /* ─ Buttons (default) ────────────────────────────────────────────── */
 QPushButton {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #1b1f27;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 7px 14px;
-    color: #e4e4e7;
+    color: #eceef2;
     font-size: 13px;
     font-weight: 500;
     min-height: 22px;
 }
-QPushButton:hover  { background: #3f3f46; border-color: #52525b; }
-QPushButton:pressed { background: #18181b; }
+QPushButton:hover  { background: #222731; border-color: #3a414e; }
+QPushButton:pressed { background: #101216; }
 QPushButton:checked {
-    background: #3b82f6;
-    border-color: #3b82f6;
-    color: #ffffff;
+    background: #0e3832;
+    border-color: #22c4a8;
+    color: #22c4a8;
 }
-QPushButton:checked:hover { background: #2563eb; }
-QPushButton:disabled { color: #71717a; border-color: #3f3f46; background: #18181b; }
+QPushButton:checked:hover { background: #13473f; }
+QPushButton:disabled { color: #5c6370; border-color: #262b34; background: #101216; }
 
-/* ─ Connect button ───────────────────────────────────────────────── */
-QPushButton#ConnBtn {
-    background: #10b981;
+/* ─ Primary CTA buttons ──────────────────────────────────────────── */
+QPushButton#ConnBtn, QPushButton#PrimaryBtn {
+    background: #22c4a8;
     border: none;
-    color: #ffffff;
-    font-size: 14px;
+    color: #081412;
+    font-size: 13px;
     font-weight: 600;
-    min-height: 36px;
-    border-radius: 6px;
+    min-height: 30px;
+    border-radius: 8px;
 }
-QPushButton#ConnBtn:hover   { background: #059669; }
-QPushButton#ConnBtn:pressed { background: #047857; }
-QPushButton#ConnBtn:disabled { background: #27272a; color: #52525b; }
+QPushButton#ConnBtn {
+    font-size: 14px;
+    min-height: 38px;
+}
+QPushButton#ConnBtn:hover, QPushButton#PrimaryBtn:hover   { background: #2bd5b7; }
+QPushButton#ConnBtn:pressed, QPushButton#PrimaryBtn:pressed { background: #169e88; }
+QPushButton#ConnBtn:disabled, QPushButton#PrimaryBtn:disabled { background: #1b1f27; color: #5c6370; }
 
 /* ─ Scrollbars ───────────────────────────────────────────────────── */
 QScrollBar:vertical {
-    background: #09090b; width: 10px; border-radius: 5px;
+    background: #0d0f12; width: 10px; border-radius: 5px;
 }
 QScrollBar::handle:vertical {
-    background: #27272a; border-radius: 5px; min-height: 24px;
+    background: #262b34; border-radius: 5px; min-height: 24px;
 }
-QScrollBar::handle:vertical:hover { background: #3f3f46; }
+QScrollBar::handle:vertical:hover { background: #3a414e; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 
 /* ─ Tool tips ────────────────────────────────────────────────────── */
 QToolTip {
-    background: #18181b;
-    border: 1px solid #3f3f46;
-    color: #f4f4f5;
+    background: #15181e;
+    border: 1px solid #262b34;
+    color: #eceef2;
     padding: 6px 10px;
-    border-radius: 4px;
+    border-radius: 6px;
     font-size: 12px;
 }
-
-/* ─ Status bar ───────────────────────────────────────────────────── */
-QStatusBar { background: #09090b; color: #71717a; font-size: 12px; border: none; border-top: 1px solid #27272a; }
-QStatusBar::item { border: none; }
 """
+
+
+def run_self_tests() -> int:
+    """Headless self-test suite for CI/buildall verification."""
+    print("=" * 60)
+    print(f"PristineCam Desktop Client v{__version__} — Self-Test Suite")
+    print("=" * 60)
+    failed = 0
+
+    # 1. Dependency Imports & Native Libraries
+    print("[1/5] Checking dependencies and native libraries...")
+    try:
+        import cv2
+        import numpy as np
+        from PyQt6 import QtCore, QtWidgets, QtGui
+        print(f"  [OK] PristineCam: v{__version__}")
+        print(f"  [OK] OpenCV: {cv2.__version__}")
+        print(f"  [OK] NumPy: {np.__version__}")
+        print(f"  [OK] PyQt6: {QtCore.PYQT_VERSION_STR}")
+        print(f"  [OK] pyvirtualcam available: {HAS_VCAM}")
+    except Exception as exc:
+        print(f"  [FAIL] Dependency check FAILED: {exc}")
+        failed += 1
+
+    # 2. Configuration Defaults & Corrupt Config Handling
+    print("[2/5] Checking configuration schema and defaults...")
+    try:
+        import tempfile
+        cfg = _load_cfg()
+        assert "stream_codec" in cfg, "Missing stream_codec key"
+        assert "target_fps" in cfg, "Missing target_fps key"
+        assert "show_ipv6" in cfg, "Missing show_ipv6 key"
+        assert cfg["stream_codec"] in ("h264", "mjpeg"), f"Invalid default stream_codec: {cfg['stream_codec']}"
+        assert cfg["target_fps"] in (0, 30, 60), f"Invalid default target_fps: {cfg['target_fps']}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not json")
+            assert _load_cfg(bad_json) == _DEFAULTS, "Corrupt JSON should fall back to defaults"
+
+            bad_types = Path(tmp) / "types.json"
+            bad_types.write_text(json.dumps({"port": True, "ip": 123, "show_stats": "yes"}))
+            loaded = _load_cfg(bad_types)
+            assert loaded["port"] == 8080 and loaded["ip"] == "192.168.1.100" and loaded["show_stats"] is False
+        print(f"  [OK] Config keys and fallback handling valid (codec={cfg['stream_codec']}, fps={cfg['target_fps']})")
+    except Exception as exc:
+        print(f"  [FAIL] Config check FAILED: {exc}")
+        failed += 1
+
+    # 3. URL Formatting, Routing & Discovery Cleanup
+    print("[3/5] Checking stream URL formatting, codec routing & mDNS cleanup...")
+    try:
+        assert _build_stream_url("192.168.1.50", "8080", False, "h264") == "http://192.168.1.50:8080/live.ts"
+        assert _build_stream_url("192.168.1.50", "8080", False, "mjpeg") == "http://192.168.1.50:8080/video_feed"
+        assert _build_stream_url("192.168.1.50", "9090", True, "h264") == "http://127.0.0.1:9090/live.ts"
+        assert _build_stream_url("fe80::1234:5678", "8080", False, "h264") == "http://[fe80::1234:5678]:8080/live.ts"
+
+        found = {
+            "Phone._pristinecam._tcp.local. [192.168.1.50]": ("192.168.1.50", 8080),
+            "Phone._pristinecam._tcp.local. [10.0.0.2]": ("10.0.0.2", 8080),
+            "Other._pristinecam._tcp.local. [192.168.1.99]": ("192.168.1.99", 8080),
+        }
+        assert _remove_discovered(found, "Phone._pristinecam._tcp.local.") is True
+        assert list(found.keys()) == ["Other._pristinecam._tcp.local. [192.168.1.99]"]
+        assert _remove_discovered(found, "Missing._pristinecam._tcp.local.") is False
+        print("  [OK] URL builder and mDNS device removal verified")
+    except Exception as exc:
+        print(f"  [FAIL] URL/discovery check FAILED: {exc}")
+        failed += 1
+
+    # 4. Zero-Copy Image Transformation Engine
+    print("[4/5] Checking zero-copy image transformation engine...")
+    try:
+        import numpy as np
+        worker = StreamWorker("http://127.0.0.1:8080/live.ts", None, target_fps=30)
+        
+        # Test synthetic frame
+        h, w = 1080, 1920
+        test_frame = np.zeros((h, w, 3), dtype=np.uint8)
+        test_frame[0, 0] = [255, 0, 0]  # Mark top-left pixel blue
+
+        # Test mirroring
+        worker.mirror_h = True
+        worker.mirror_v = False
+        worker.rotation = 0
+        out_h = worker._apply_transforms(test_frame)
+        assert out_h.shape == (h, w, 3), f"Shape mismatch: {out_h.shape}"
+        assert np.array_equal(out_h[0, -1], [255, 0, 0]), "Horizontal mirror failed"
+        assert out_h.flags.c_contiguous, "Memory not C-contiguous after mirror"
+
+        # Test 90 degree rotation
+        worker.mirror_h = False
+        worker.rotation = 90
+        out_90 = worker._apply_transforms(test_frame)
+        assert out_90.shape == (w, h, 3), f"Rotation 90 shape mismatch: {out_90.shape}"
+        assert out_90.flags.c_contiguous, "Memory not C-contiguous after 90 deg rotation"
+
+        # Test 60 FPS pacing interval calculation and dynamic auto-negotiation
+        worker_60 = StreamWorker("http://127.0.0.1:8080/live.ts", None, target_fps=60)
+        assert abs(worker_60.frame_interval - (1.0 / 60)) < 1e-6, "60 FPS frame interval incorrect"
+        worker_auto = StreamWorker("http://127.0.0.1:8080/live.ts", None, target_fps=0)
+        assert worker_auto._auto_fps, "StreamWorker should be in auto_fps mode"
+        worker_auto.update_target_fps(60)
+        assert abs(worker_auto.frame_interval - (1.0 / 60)) < 1e-6, "Auto-negotiated 60 FPS frame interval incorrect"
+        assert worker_auto.target_fps == 60, "Auto-negotiated target_fps not updated"
+        print("  [OK] Zero-copy transforms and 60 FPS pacing/auto-negotiation verified")
+    except Exception as exc:
+        print(f"  [FAIL] Transformation test FAILED: {exc}")
+        failed += 1
+
+    # 5. Virtual Camera Availability Check
+    print("[5/5] Checking virtual camera backend availability...")
+    try:
+        if HAS_VCAM:
+            print(f"  [OK] pyvirtualcam is installed; backends detected: {list(_BACKENDS.keys())}")
+        else:
+            print("  [WARN] pyvirtualcam is not installed in current environment (optional on PC without VCam driver)")
+    except Exception as exc:
+        print(f"  [FAIL] VCam check FAILED: {exc}")
+        failed += 1
+
+    print("=" * 60)
+    if failed == 0:
+        print("ALL TESTS PASSED! Ready for compilation.")
+        print("=" * 60)
+        return 0
+    else:
+        print(f"TESTS FAILED: {failed} error(s) detected. Aborting build.")
+        print("=" * 60)
+        return 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1383,6 +1841,12 @@ QStatusBar::item { border: none; }
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
+    if DEBUG_MODE:
+        print("=" * 60)
+        print(f"  PristineCam v{__version__} Debug Logging: ACTIVE (--DEBUG=ON)")
+        print(f"  Python: {sys.version.split()[0]} | OpenCV: {cv2.__version__}")
+        print("=" * 60, flush=True)
+
     app = QApplication(sys.argv)
     app.setApplicationName("PristineCam")
     app.setOrganizationName("PristineCam")
@@ -1396,4 +1860,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("Usage: python pristinecam.py [OPTIONS]")
+        print("Options:")
+        print("  --debug, --DEBUG=ON    Enable verbose stream diagnostic logging")
+        print("  --self-test            Run internal verification tests and exit")
+        print("  -h, --help             Show this help message and exit")
+        sys.exit(0)
+    if "--self-test" in sys.argv:
+        sys.exit(run_self_tests())
     main()

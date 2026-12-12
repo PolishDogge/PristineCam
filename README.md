@@ -8,7 +8,10 @@ PristineCam is a private, open-source, ad-free desktop virtual camera powered by
 ## Features
 
 - **Strictly Local & Private:** Zero analytics, zero tracking, no cloud telemetry, no internet required. All traffic stays on your local network or USB cable.
+- **Hardware H.264 & MJPEG Streaming:** High-performance hardware-accelerated H.264 compression via MPEG-TS for crystal-clear quality and reduced bandwidth, with legacy MJPEG fallback.
+- **Dynamic Auto-FPS Negotiation:** Automatically synchronizes PC virtual webcam pacing with the phone camera's active framerate (30 / 60 FPS).
 - **Auto-Discovery (mDNS):** The PC client automatically finds your phone on the Wi-Fi network—no manual IP typing required!
+- **Battery & Device Telemetry:** Real-time battery percentage and charging status displayed directly in the desktop interface.
 - **OLED Battery Saver:** The Android app automatically darkens the screen after 1 minute of streaming to save battery and prevent screen burn-in.
 - **Background Streaming:** The Android app runs as a foreground service, so the camera stream continues even if you switch apps.
 - **Low Latency USB Mode:** Connect via USB and ADB port-forwarding for a direct, low-latency stream without relying on Wi-Fi stability.
@@ -16,7 +19,6 @@ PristineCam is a private, open-source, ad-free desktop virtual camera powered by
 - **Standalone Windows Executable:** No need to install Python. Just download the `.exe` and run it.
 
 ---
-
 ## Download & Installation (Recommended)
 
 Pre-built releases for Android and Windows are available on the [GitHub Releases](https://github.com/PolishDogge/PristineCam/releases) page.
@@ -59,13 +61,14 @@ If you prefer to compile PristineCam yourself:
 ### PC Client
 1. Install [Python 3.8+](https://www.python.org/downloads/).
 2. Clone the repo and install dependencies: `pip install -r requirements.txt`
-3. Run from source: `python gui_client.py` (or headless: `python pc_client.py --ip YOUR_PHONE_IP --port 8080`)
-4. **Build the `.exe`:** Run `.\buildexe.py` (requires Pyinstaller).
+3. Run from source: `python pristinecam.py`
+4. **Build from source:** Run `python buildexe.py` (for PC executable) or `python release/buildall.py` (for unified Android + PC build).
+5. **Run self-tests:** `python pristinecam.py --self-test`
 
 ### Android App
-1. Open the `android/` folder in **Android Studio**.
-2. Wait for Gradle Sync to complete.
-3. Build the APK using `gradle assembleRelease` (or run it directly to your connected device).
+1. Open the `android/` folder in **Android Studio**, or build from the repo root with `python build_apk.py` (`--release` for a release APK).
+2. Wait for Gradle Sync to complete if using Android Studio.
+3. Build manually with `gradle assembleRelease` and run unit tests with `gradle testDebugUnitTest` (from `android/`).
 
 ---
 

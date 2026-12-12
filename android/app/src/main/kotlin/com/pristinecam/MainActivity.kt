@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.WindowManager
@@ -15,8 +16,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,18 +37,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -67,19 +74,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.zIndex
-import kotlin.OptIn
-import androidx.annotation.OptIn as AndroidXOptIn
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pristinecam.ui.theme.Hairline
+import com.pristinecam.ui.theme.PanelBg
 import com.pristinecam.ui.theme.PristineCamTheme
+import com.pristinecam.ui.theme.TallyRed
+import com.pristinecam.ui.theme.TealAccent
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
@@ -99,12 +115,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) bindToService() else finish()
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val camGranted = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (camGranted) bindToService() else finish()
     }
-
-    // ── Activity lifecycle ──────────────────────────────────────────────────────────
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -124,10 +140,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-    }
-
     override fun onDestroy() {
         if (serviceBound) {
             service?.attachPreview(null)
@@ -137,56 +149,68 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    // ── Permission + binding ────────────────────────────────────────────────────────
-
     private fun checkAndRequestPermission() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val missing = mutableListOf<String>()
+        if (!hasCam) missing.add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
         ) {
-            bindToService()
-        } else {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        if (hasCam) bindToService()
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun bindToService() {
         val intent = Intent(this, StreamingService::class.java)
-        ContextCompat.startForegroundService(this, intent)
         bindService(intent, serviceConnection, BIND_AUTO_CREATE)
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Composables
-// ─────────────────────────────────────────────────────────────────────────────
-
 @OptIn(ExperimentalMaterial3Api::class)
-@AndroidXOptIn(ExperimentalCamera2Interop::class)
 @Composable
 private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
     val isStreaming       by service.isStreaming.collectAsStateWithLifecycle()
     val streamUrl         by service.streamUrl.collectAsStateWithLifecycle()
     val currentRes        by service.resolution.collectAsStateWithLifecycle()
+    val targetFps         by service.targetFps.collectAsStateWithLifecycle()
     val screenSaverActive by service.isScreenSaverActive.collectAsStateWithLifecycle()
     val torchEnabled      by service.torchEnabled.collectAsStateWithLifecycle()
     val exposureIndex     by service.exposureIndex.collectAsStateWithLifecycle()
+    val exposureRange     by service.exposureRange.collectAsStateWithLifecycle()
     val wbMode            by service.wbMode.collectAsStateWithLifecycle()
+    val isFrontCamera     by service.isFrontCamera.collectAsStateWithLifecycle()
 
-    var showPreview          by remember { mutableStateOf(true) }
-    var isFrontCamera        by remember { mutableStateOf(false) }
-    var showOptions          by remember { mutableStateOf(false) }
-    var showCameraControls   by remember { mutableStateOf(false) }   // per-session option, default OFF
-    val previewView          = remember { PreviewView(activity) }
+    var showPreview        by remember { mutableStateOf(true) }
+    var showOptions        by remember { mutableStateOf(false) }
+    var showCameraControls by remember { mutableStateOf(false) }
+    var focusTap           by remember { mutableStateOf<Offset?>(null) }
+    var copiedUrl          by remember { mutableStateOf(false) }
+    val previewView        = remember { PreviewView(activity) }
+    val clipboard          = LocalClipboardManager.current
 
-    // Attach/detach CameraX Preview.
     LaunchedEffect(showPreview, isStreaming) {
         service.attachPreview(if (showPreview && isStreaming) previewView else null)
     }
     DisposableEffect(Unit) {
         onDispose { service.attachPreview(null) }
     }
+    LaunchedEffect(focusTap) {
+        if (focusTap != null) {
+            delay(900)
+            focusTap = null
+        }
+    }
+    LaunchedEffect(copiedUrl) {
+        if (copiedUrl) {
+            delay(1500)
+            copiedUrl = false
+        }
+    }
 
-    // Brightness management.
     SideEffect {
         activity.window?.let { w ->
             if (isStreaming || screenSaverActive) {
@@ -205,17 +229,18 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
     }
 
     val btnColor by animateColorAsState(
-        targetValue  = if (isStreaming) Color(0xFFE53935) else Color(0xFF00897B),
-        animationSpec = tween(300),
-        label        = "btnColor"
+        targetValue   = if (isStreaming) TallyRed else TealAccent,
+        animationSpec = tween(220),
+        label         = "btnColor"
+    )
+    val frameBorder by animateColorAsState(
+        targetValue   = if (isStreaming) TealAccent.copy(alpha = 0.55f) else Hairline,
+        animationSpec = tween(220),
+        label         = "frameBorder"
     )
 
-    // Wrap everything in a Box so we can layer the OLED overlay on top
-    // WITHOUT removing the rest of the UI (including the camera preview surface)
-    // from the composition tree. Removing the AndroidView via early return caused
-    // the PreviewView to lose its window and release its surface, stalling CameraX.
+    // Keep PreviewView mounted under the OLED overlay so CameraX surface never drops.
     Box(modifier = Modifier.fillMaxSize()) {
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -223,271 +248,313 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-
-        // ── App bar ────────────────────────────────────────────────────────────────
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector        = Icons.Default.CameraAlt,
-                contentDescription = null,
-                tint               = MaterialTheme.colorScheme.primary,
-                modifier           = Modifier.size(22.dp)
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text  = "PristineCam",
-                style = MaterialTheme.typography.titleLarge,
-            )
-            Spacer(Modifier.weight(1f))
-            // Live indicator
-            if (isStreaming) {
+            // ── Header ──────────────────────────────────────────────────────────
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (isStreaming) TallyRed else TealAccent)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text  = "PristineCam",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Spacer(Modifier.weight(1f))
                 Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color(0xFF4CAF50).copy(alpha = 0.15f)
+                    shape  = RoundedCornerShape(8.dp),
+                    color  = PanelBg,
+                    border = BorderStroke(1.dp, Hairline)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment    = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Surface(
-                            modifier = Modifier.size(7.dp),
-                            shape    = RoundedCornerShape(50),
-                            color    = Color(0xFF4CAF50)
-                        ) {}
+                    Text(
+                        text     = if (isStreaming) "Live ${currentRes.label} ${targetFps}fps" else "${currentRes.label} ${targetFps}fps",
+                        style    = MaterialTheme.typography.labelSmall,
+                        color    = if (isStreaming) TealAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                IconButton(onClick = { showOptions = true }) {
+                    Icon(
+                        imageVector        = Icons.Default.Settings,
+                        contentDescription = "Options",
+                        tint               = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            // ── Scrollable body ─────────────────────────────────────────────────
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // ── 16:9 Viewfinder ────────────────────────────────────────────
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF08090B))
+                        .border(1.dp, frameBorder, RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (showPreview && isStreaming) {
+                        AndroidView(
+                            factory  = { previewView },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    detectTapGestures { offset ->
+                                        focusTap = offset
+                                        val point = previewView.meteringPointFactory.createPoint(
+                                            offset.x, offset.y
+                                        )
+                                        service.tapToFocus(point)
+                                    }
+                                }
+                        )
+                        focusTap?.let { tap ->
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val boxSize = 52.dp.toPx()
+                                drawRect(
+                                    color   = TealAccent,
+                                    topLeft = Offset(tap.x - boxSize / 2f, tap.y - boxSize / 2f),
+                                    size    = Size(boxSize, boxSize),
+                                    style   = Stroke(width = 1.75.dp.toPx())
+                                )
+                            }
+                        }
+                    } else {
+                        ViewfinderGuides(
+                            isStreaming = isStreaming,
+                            modifier    = Modifier.fillMaxSize()
+                        )
                         Text(
-                            text  = "LIVE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF4CAF50)
+                            text  = if (!isStreaming) "Tap Start streaming to open camera" else "Preview paused to save battery",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Spacer(Modifier.width(8.dp))
-            }
-            // ⚙ Options button
-            IconButton(onClick = { showOptions = true }) {
-                Icon(
-                    imageVector        = Icons.Default.Settings,
-                    contentDescription = "Options",
-                    tint               = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
 
-        // ── Camera preview ─────────────────────────────────────────────────────────
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFF111316)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (showPreview && isStreaming) {
-                AndroidView(
-                    factory  = { previewView },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures { offset ->
-                                val point = previewView.meteringPointFactory.createPoint(
-                                    offset.x, offset.y
-                                )
-                                service.tapToFocus(point)
-                            }
-                        }
-                )
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector        = Icons.Default.CameraAlt,
-                        contentDescription = null,
-                        tint               = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-                        modifier           = Modifier.size(52.dp)
-                    )
-                    Text(
-                        text  = when {
-                            !isStreaming -> "Tap \u201cStart Streaming\u201d to begin"
-                            else         -> "Preview is hidden"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(20.dp))
-
-        // ── Controls ──────────────────────────────────────────────────────────────
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-
-            // URL card
-            Surface(
-                modifier       = Modifier.fillMaxWidth(),
-                shape          = RoundedCornerShape(14.dp),
-                color          = MaterialTheme.colorScheme.surfaceVariant,
-                tonalElevation = 1.dp
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    Text(
-                        text  = if (isStreaming) "Connect your PC to:" else "Stream address",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text  = streamUrl ?: "Start streaming to see the URL",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (streamUrl != null)
-                            MaterialTheme.colorScheme.onSurface
-                        else
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // Start / Stop button
-            Button(
-                onClick = {
-                    val action = if (isStreaming) StreamingService.ACTION_STOP
-                                 else             StreamingService.ACTION_START
-                    ContextCompat.startForegroundService(
-                        activity,
-                        Intent(activity, StreamingService::class.java).apply { this.action = action }
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-                shape  = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = btnColor)
-            ) {
-                Text(
-                    text  = if (isStreaming) "Stop Streaming" else "Start Streaming",
-                    style = MaterialTheme.typography.labelLarge
-                )
-            }
-
-            // Preview toggle + Camera flip row
-            Row(
-                modifier              = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick  = { showPreview = !showPreview },
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    shape    = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(
-                        imageVector = if (showPreview) Icons.Default.Visibility
-                                      else             Icons.Default.VisibilityOff,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text  = if (showPreview) "Preview On" else "Preview Off",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-
-                OutlinedButton(
-                    onClick  = {
-                        isFrontCamera = !isFrontCamera
-                        service.setLensFacing(isFrontCamera)
-                    },
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    shape    = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(
-                        imageVector        = Icons.Default.Cameraswitch,
-                        contentDescription = null,
-                        modifier           = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text  = if (isFrontCamera) "Front" else "Back",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
-
-            // ── Advanced camera controls (shown only when enabled in Options) ─────
-            if (showCameraControls && isStreaming) {
+                // ── Connection strip ───────────────────────────────────────────
                 Surface(
-                    modifier       = Modifier.fillMaxWidth(),
-                    shape          = RoundedCornerShape(14.dp),
-                    color          = MaterialTheme.colorScheme.surfaceVariant,
-                    tonalElevation = 1.dp
+                    modifier = Modifier.fillMaxWidth(),
+                    shape    = RoundedCornerShape(12.dp),
+                    color    = PanelBg,
+                    border   = BorderStroke(1.dp, Hairline)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "Camera Controls",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        // Torch
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Torch", style = MaterialTheme.typography.bodyMedium)
-                            Switch(
-                                checked         = torchEnabled,
-                                onCheckedChange = { service.setTorch(it) }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text  = if (isStreaming) "Stream address" else "Standby",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isStreaming) TealAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text     = streamUrl ?: "Ready for Wi-Fi or USB connection",
+                                style    = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = if (streamUrl != null) FontFamily.Monospace else FontFamily.Default
+                                ),
+                                color    = if (streamUrl != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-
-                        // Exposure
-                        Text("Exposure", style = MaterialTheme.typography.bodyMedium)
-                        Slider(
-                            value         = exposureIndex.toFloat(),
-                            onValueChange = { service.stepExposure(it.toInt()) },
-                            valueRange    = -4f..4f,
-                            steps         = 7
-                        )
-
-                        // White balance
-                        val wbOptions = listOf("AUTO", "DAYLIGHT", "CLOUDY", "FLUORESCENT", "INCANDESCENT")
-                        var wbExpanded by remember { mutableStateOf(false) }
-                        Box {
+                        if (streamUrl != null) {
+                            Spacer(Modifier.width(8.dp))
                             OutlinedButton(
-                                onClick        = { wbExpanded = true },
-                                shape          = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                                modifier       = Modifier.fillMaxWidth()
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(streamUrl!!))
+                                    copiedUrl = true
+                                },
+                                shape          = RoundedCornerShape(8.dp),
+                                border         = BorderStroke(1.dp, Hairline),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
-                                Text("WB: $wbMode", style = MaterialTheme.typography.labelMedium)
+                                Icon(
+                                    imageVector        = if (copiedUrl) Icons.Default.Check else Icons.Default.ContentCopy,
+                                    contentDescription = "Copy address",
+                                    tint               = if (copiedUrl) TealAccent else MaterialTheme.colorScheme.onSurface,
+                                    modifier           = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text  = if (copiedUrl) "Copied" else "Copy",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (copiedUrl) TealAccent else MaterialTheme.colorScheme.onSurface
+                                )
                             }
-                            DropdownMenu(
-                                expanded        = wbExpanded,
-                                onDismissRequest = { wbExpanded = false }
+                        }
+                    }
+                }
+
+                // ── Primary action ─────────────────────────────────────────────
+                Button(
+                    onClick = {
+                        val action = if (isStreaming) StreamingService.ACTION_STOP
+                        else StreamingService.ACTION_START
+                        ContextCompat.startForegroundService(
+                            activity,
+                            Intent(activity, StreamingService::class.java).apply { this.action = action }
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape  = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = btnColor,
+                        contentColor   = if (isStreaming) Color.White else Color(0xFF081412)
+                    )
+                ) {
+                    Text(
+                        text  = if (isStreaming) "Stop streaming" else "Start streaming",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                // ── Preview & Lens row ─────────────────────────────────────────
+                Row(
+                    modifier              = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick  = { showPreview = !showPreview },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape    = RoundedCornerShape(12.dp),
+                        border   = BorderStroke(1.dp, Hairline),
+                        colors   = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (showPreview) PanelBg else Color.Transparent,
+                            contentColor   = MaterialTheme.colorScheme.onSurface
+                        )
+                    ) {
+                        Icon(
+                            imageVector        = if (showPreview) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                            contentDescription = null,
+                            tint               = if (showPreview) TealAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier           = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text  = if (showPreview) "Preview on" else "Preview off",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick  = { service.setLensFacing(!isFrontCamera) },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape    = RoundedCornerShape(12.dp),
+                        border   = BorderStroke(1.dp, Hairline),
+                        colors   = ButtonDefaults.outlinedButtonColors(
+                            containerColor = PanelBg,
+                            contentColor   = MaterialTheme.colorScheme.onSurface
+                        )
+                    ) {
+                        Icon(
+                            imageVector        = Icons.Default.Cameraswitch,
+                            contentDescription = null,
+                            tint               = TealAccent,
+                            modifier           = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text  = if (isFrontCamera) "Front camera" else "Back camera",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
+                // ── Advanced camera controls ───────────────────────────────────
+                if (showCameraControls && isStreaming) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape    = RoundedCornerShape(12.dp),
+                        color    = PanelBg,
+                        border   = BorderStroke(1.dp, Hairline)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment     = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier              = Modifier.fillMaxWidth()
                             ) {
-                                wbOptions.forEach { opt ->
-                                    DropdownMenuItem(
-                                        text    = { Text(opt) },
-                                        onClick = {
-                                            service.setWhiteBalance(opt)
-                                            wbExpanded = false
-                                        }
+                                Text("Torch", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked         = torchEnabled,
+                                    onCheckedChange = { service.setTorch(it) }
+                                )
+                            }
+
+                            if (exposureRange.upper > exposureRange.lower) {
+                                Column {
+                                    Row(
+                                        modifier              = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Exposure", style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            text  = if (exposureIndex > 0) "+$exposureIndex" else "$exposureIndex",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = TealAccent
+                                        )
+                                    }
+                                    Slider(
+                                        value         = exposureIndex.toFloat(),
+                                        onValueChange = { service.stepExposure(it.roundToInt()) },
+                                        valueRange    = exposureRange.lower.toFloat()..exposureRange.upper.toFloat(),
+                                        steps         = (exposureRange.upper - exposureRange.lower - 1).coerceAtLeast(0)
                                     )
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("White balance", style = MaterialTheme.typography.bodyMedium)
+                                val wbOptions = listOf(
+                                    "AUTO" to "Auto",
+                                    "DAYLIGHT" to "Daylight",
+                                    "CLOUDY" to "Cloudy",
+                                    "FLUORESCENT" to "Fluorescent",
+                                    "INCANDESCENT" to "Tungsten"
+                                )
+                                Row(
+                                    modifier              = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    wbOptions.forEach { (key, label) ->
+                                        val selected = key == wbMode
+                                        Surface(
+                                            onClick = { service.setWhiteBalance(key) },
+                                            shape   = RoundedCornerShape(8.dp),
+                                            color   = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.background,
+                                            border  = BorderStroke(1.dp, if (selected) TealAccent else Hairline)
+                                        ) {
+                                            Text(
+                                                text     = label,
+                                                style    = MaterialTheme.typography.labelMedium,
+                                                color    = if (selected) TealAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -495,11 +562,7 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
                 }
             }
         }
-        }   // end Column
 
-        // ── OLED saver overlay — layered on top of the Column.
-        // The Column (and its AndroidView/PreviewView) stays in the composition
-        // tree the whole time, keeping the CameraX surface alive.
         if (screenSaverActive) {
             Box(
                 modifier = Modifier
@@ -510,127 +573,178 @@ private fun MainScreen(service: StreamingService, activity: ComponentActivity) {
                     }
             )
         }
+    }
 
-    }   // end Box
-
-    // ── Options bottom sheet ───────────────────────────────────────────────────
     if (showOptions) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showOptions = false },
             sheetState       = sheetState,
+            containerColor   = PanelBg,
             shape            = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
         ) {
             OptionsSheet(
-                currentRes          = currentRes,
-                showCameraControls  = showCameraControls,
-                onResolutionChange  = { service.setResolution(it) },
+                currentRes             = currentRes,
+                targetFps              = targetFps,
+                showCameraControls     = showCameraControls,
+                onResolutionChange     = { service.setResolution(it) },
+                onFpsChange            = { service.setTargetFps(it) },
                 onCameraControlsToggle = { showCameraControls = it },
-                onDismiss           = { showOptions = false }
+                onDismiss              = { showOptions = false }
             )
         }
     }
 }
 
-// ── Options bottom sheet content ──────────────────────────────────────────────
+@Composable
+private fun ViewfinderGuides(isStreaming: Boolean, modifier: Modifier = Modifier) {
+    val guideColor = if (isStreaming) TealAccent.copy(alpha = 0.45f) else Hairline
+    Canvas(modifier = modifier) {
+        val pad = 18.dp.toPx()
+        val arm = 18.dp.toPx()
+        val stroke = 1.5.dp.toPx()
+        val w = size.width
+        val h = size.height
+
+        // Corner brackets
+        val corners = listOf(
+            Offset(pad, pad) to Pair(Offset(pad + arm, pad), Offset(pad, pad + arm)),
+            Offset(w - pad, pad) to Pair(Offset(w - pad - arm, pad), Offset(w - pad, pad + arm)),
+            Offset(pad, h - pad) to Pair(Offset(pad + arm, h - pad), Offset(pad, h - pad - arm)),
+            Offset(w - pad, h - pad) to Pair(Offset(w - pad - arm, h - pad), Offset(w - pad, h - pad - arm))
+        )
+        corners.forEach { (origin, ends) ->
+            drawLine(guideColor, origin, ends.first, strokeWidth = stroke)
+            drawLine(guideColor, origin, ends.second, strokeWidth = stroke)
+        }
+    }
+}
 
 @Composable
 private fun OptionsSheet(
     currentRes: StreamingService.StreamResolution,
+    targetFps: Int,
     showCameraControls: Boolean,
     onResolutionChange: (StreamingService.StreamResolution) -> Unit,
+    onFpsChange: (Int) -> Unit,
     onCameraControlsToggle: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
-            .padding(bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
     ) {
         Text(
-            text  = "Options",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 20.dp)
+            text     = "Stream options",
+            style    = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(bottom = 16.dp)
         )
 
-        // ── Stream Quality ─────────────────────────────────────────────────
         Text(
-            text  = "Stream Quality",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(bottom = 10.dp)
+            text     = "Resolution",
+            style    = MaterialTheme.typography.labelMedium,
+            color    = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp)
         )
-
-        StreamingService.StreamResolution.entries.forEach { res ->
-            val selected = res == currentRes
-            Surface(
-                onClick  = { onResolutionChange(res); onDismiss() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 3.dp),
-                shape          = RoundedCornerShape(12.dp),
-                color          = if (selected)
-                    MaterialTheme.colorScheme.primaryContainer
-                else
-                    MaterialTheme.colorScheme.surfaceVariant,
-                tonalElevation = if (selected) 2.dp else 0.dp
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment    = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+        Row(
+            modifier              = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StreamingService.StreamResolution.entries.forEach { res ->
+                val selected = res == currentRes
+                Surface(
+                    onClick  = { onResolutionChange(res); onDismiss() },
+                    modifier = Modifier.weight(1f),
+                    shape    = RoundedCornerShape(10.dp),
+                    color    = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.background,
+                    border   = BorderStroke(1.dp, if (selected) TealAccent else Hairline)
                 ) {
-                    Column {
+                    Column(
+                        modifier            = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
                         Text(
-                            text      = res.label,
-                            style     = MaterialTheme.typography.bodyMedium,
+                            text       = res.label,
+                            style      = MaterialTheme.typography.bodyMedium,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color     = if (selected)
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            else
-                                MaterialTheme.colorScheme.onSurface
+                            color      = if (selected) TealAccent else MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text  = "${res.size.width}\u00d7${res.size.height} \u00b7 30 FPS",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (selected)
-                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-                            else
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                            text  = "${res.size.width}\u00d7${res.size.height}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
-                    if (selected) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.primary
-                        ) {
-                            Text(
-                                text     = "Active",
-                                style    = MaterialTheme.typography.labelSmall,
-                                color    = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
                     }
                 }
             }
         }
 
-        HorizontalDivider(modifier = Modifier.padding(vertical = 20.dp))
+        Spacer(Modifier.height(16.dp))
 
-        // ── Advanced Camera Controls toggle ────────────────────────────────
+        Text(
+            text     = "Framerate",
+            style    = MaterialTheme.typography.labelMedium,
+            color    = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment    = Alignment.CenterVertically,
+            modifier              = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(30 to "30 fps", 60 to "60 fps").forEach { (fps, label) ->
+                val selected = fps == targetFps
+                Surface(
+                    onClick  = { onFpsChange(fps) },
+                    modifier = Modifier.weight(1f),
+                    shape    = RoundedCornerShape(10.dp),
+                    color    = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.background,
+                    border   = BorderStroke(1.dp, if (selected) TealAccent else Hairline)
+                ) {
+                    Box(
+                        modifier         = Modifier.padding(vertical = 11.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text       = label,
+                            style      = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color      = if (selected) TealAccent else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+
+        if (targetFps == 60) {
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                shape  = RoundedCornerShape(10.dp),
+                color  = MaterialTheme.colorScheme.tertiaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text     = "60 fps works best in bright light over 5 GHz Wi-Fi or USB.",
+                    style    = MaterialTheme.typography.bodySmall,
+                    color    = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        HorizontalDivider(color = Hairline, modifier = Modifier.padding(vertical = 18.dp))
+
+        Row(
+            modifier              = Modifier.fillMaxWidth(),
+            verticalAlignment     = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text  = "Advanced Camera Controls",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text       = "Camera controls",
+                    style      = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
                 Text(
@@ -648,10 +762,6 @@ private fun OptionsSheet(
     }
 }
 
-
-
-// ── Splash screen ─────────────────────────────────────────────────────────────
-
 @Composable
 private fun SplashScreen() {
     Box(
@@ -662,22 +772,21 @@ private fun SplashScreen() {
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Icon(
-                imageVector        = Icons.Default.CameraAlt,
-                contentDescription = null,
-                tint               = MaterialTheme.colorScheme.primary,
-                modifier           = Modifier.size(64.dp)
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(TealAccent)
             )
             Text(
-                text       = "PristineCam",
-                style      = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold
+                text  = "PristineCam",
+                style = MaterialTheme.typography.headlineMedium
             )
             CircularProgressIndicator(
-                modifier    = Modifier.size(28.dp),
-                color       = MaterialTheme.colorScheme.primary,
+                modifier    = Modifier.size(24.dp),
+                color       = TealAccent,
                 strokeWidth = 2.dp
             )
         }
