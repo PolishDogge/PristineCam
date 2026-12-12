@@ -145,7 +145,6 @@ class MainActivity : ComponentActivity() {
 
     private fun bindToService() {
         val intent = Intent(this, StreamingService::class.java)
-        ContextCompat.startForegroundService(this, intent)
         bindService(intent, serviceConnection, BIND_AUTO_CREATE)
     }
 }
