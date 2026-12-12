@@ -401,7 +401,7 @@ class StreamWorker(QObject):
             if frame_idx == 1:
                 debug_log(f"First frame received! Resolution: {frame.shape[1]}x{frame.shape[0]}")
                 self.status_message.emit(f"Streaming ({frame.shape[1]}x{frame.shape[0]})")
-                if self._auto_fps and cap is not None:
+                if self._auto_fps and not is_ts and cap is not None:
                     try:
                         c_fps = cap.get(cv2.CAP_PROP_FPS)
                         if c_fps and 15 <= c_fps <= 120:
