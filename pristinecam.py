@@ -142,17 +142,34 @@ _DEFAULTS: dict = {
     "target_fps": 0,
 }
 
-def _load_cfg() -> dict:
+def _load_cfg(path: Path = CONFIG_FILE) -> dict:
     cfg = _DEFAULTS.copy()
-    if CONFIG_FILE.exists():
+    if path.exists():
         try:
-            loaded = json.loads(CONFIG_FILE.read_text())
+            loaded = json.loads(path.read_text())
             for k, v in _DEFAULTS.items():
-                if k in loaded and isinstance(loaded[k], type(v)):
+                if k in loaded and type(loaded[k]) is type(v):
                     cfg[k] = loaded[k]
         except Exception:
             pass
     return cfg
+
+
+def _build_stream_url(ip: str, port: str, usb_mode: bool, codec: str) -> str:
+    host = "127.0.0.1" if usb_mode else (ip.strip() or "192.168.1.100")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    p = port.strip() or "8080"
+    endpoint = "live.ts" if codec == "h264" else "video_feed"
+    return f"http://{host}:{p}/{endpoint}"
+
+
+def _remove_discovered(discovered: dict, name: str) -> bool:
+    prefix = f"{name} ["
+    stale = [k for k in discovered if k == name or k.startswith(prefix)]
+    for k in stale:
+        del discovered[k]
+    return bool(stale)
 
 
 def _save_cfg(cfg: dict) -> None:
@@ -1121,11 +1138,7 @@ class MainWindow(QMainWindow):
 
     def _on_device_lost(self, name: str) -> None:
         """Slot — called on main thread via Qt queued connection."""
-        prefix = f"{name} ["
-        stale = [k for k in self._discovered if k == name or k.startswith(prefix)]
-        for k in stale:
-            del self._discovered[k]
-        if stale:
+        if _remove_discovered(self._discovered, name):
             self._refresh_device_dropdown()
 
     def _refresh_device_dropdown(self) -> None:
@@ -1213,16 +1226,12 @@ class MainWindow(QMainWindow):
     # ── Connection control ────────────────────────────────────────────────
 
     def _stream_url(self) -> str:
-        ip   = "127.0.0.1" if self._usb.isChecked() else (
-               self._ip.text().strip() or "192.168.1.100")
-               
-        if ":" in ip and not ip.startswith("["):
-            ip = f"[{ip}]"
-            
-        port = self._port.text().strip() or "8080"
-        codec = self._cfg.get("stream_codec", "h264")
-        endpoint = "live.ts" if codec == "h264" else "video_feed"
-        return f"http://{ip}:{port}/{endpoint}"
+        return _build_stream_url(
+            self._ip.text(),
+            self._port.text(),
+            self._usb.isChecked(),
+            self._cfg.get("stream_codec", "h264"),
+        )
 
     def _toggle_connection(self) -> None:
         if self._connected:
@@ -1596,40 +1605,50 @@ def run_self_tests() -> int:
         print(f"  [FAIL] Dependency check FAILED: {exc}")
         failed += 1
 
-    # 2. Configuration Defaults & Integrity
+    # 2. Configuration Defaults & Corrupt Config Handling
     print("[2/5] Checking configuration schema and defaults...")
     try:
+        import tempfile
         cfg = _load_cfg()
         assert "stream_codec" in cfg, "Missing stream_codec key"
         assert "target_fps" in cfg, "Missing target_fps key"
         assert "show_ipv6" in cfg, "Missing show_ipv6 key"
         assert cfg["stream_codec"] in ("h264", "mjpeg"), f"Invalid default stream_codec: {cfg['stream_codec']}"
         assert cfg["target_fps"] in (0, 30, 60), f"Invalid default target_fps: {cfg['target_fps']}"
-        print(f"  [OK] Config keys valid (codec={cfg['stream_codec']}, fps={cfg['target_fps']})")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not json")
+            assert _load_cfg(bad_json) == _DEFAULTS, "Corrupt JSON should fall back to defaults"
+
+            bad_types = Path(tmp) / "types.json"
+            bad_types.write_text(json.dumps({"port": True, "ip": 123, "show_stats": "yes"}))
+            loaded = _load_cfg(bad_types)
+            assert loaded["port"] == 8080 and loaded["ip"] == "192.168.1.100" and loaded["show_stats"] is False
+        print(f"  [OK] Config keys and fallback handling valid (codec={cfg['stream_codec']}, fps={cfg['target_fps']})")
     except Exception as exc:
         print(f"  [FAIL] Config check FAILED: {exc}")
         failed += 1
 
-    # 3. URL Formatting & Routing
-    print("[3/5] Checking stream URL formatting & codec routing...")
+    # 3. URL Formatting, Routing & Discovery Cleanup
+    print("[3/5] Checking stream URL formatting, codec routing & mDNS cleanup...")
     try:
-        # IPv4 + H.264
-        url_h264 = "http://192.168.1.50:8080/live.ts"
-        # IPv4 + MJPEG
-        url_mjpeg = "http://192.168.1.50:8080/video_feed"
-        # Status derivation
-        stat_h264 = url_h264.replace("/live.ts", "/status").replace("/video_feed", "/status")
-        stat_mjpeg = url_mjpeg.replace("/live.ts", "/status").replace("/video_feed", "/status")
-        assert stat_h264 == "http://192.168.1.50:8080/status", f"H.264 status URL mismatch: {stat_h264}"
-        assert stat_mjpeg == "http://192.168.1.50:8080/status", f"MJPEG status URL mismatch: {stat_mjpeg}"
+        assert _build_stream_url("192.168.1.50", "8080", False, "h264") == "http://192.168.1.50:8080/live.ts"
+        assert _build_stream_url("192.168.1.50", "8080", False, "mjpeg") == "http://192.168.1.50:8080/video_feed"
+        assert _build_stream_url("192.168.1.50", "9090", True, "h264") == "http://127.0.0.1:9090/live.ts"
+        assert _build_stream_url("fe80::1234:5678", "8080", False, "h264") == "http://[fe80::1234:5678]:8080/live.ts"
 
-        # IPv6 formatting check
-        ip_v6 = "fe80::1234:5678"
-        formatted_v6 = f"[{ip_v6}]" if ":" in ip_v6 and not ip_v6.startswith("[") else ip_v6
-        assert formatted_v6 == "[fe80::1234:5678]", f"IPv6 bracket formatting failed: {formatted_v6}"
-        print("  [OK] URL formatting and status URL derivation verified")
+        found = {
+            "Phone._pristinecam._tcp.local. [192.168.1.50]": ("192.168.1.50", 8080),
+            "Phone._pristinecam._tcp.local. [10.0.0.2]": ("10.0.0.2", 8080),
+            "Other._pristinecam._tcp.local. [192.168.1.99]": ("192.168.1.99", 8080),
+        }
+        assert _remove_discovered(found, "Phone._pristinecam._tcp.local.") is True
+        assert list(found.keys()) == ["Other._pristinecam._tcp.local. [192.168.1.99]"]
+        assert _remove_discovered(found, "Missing._pristinecam._tcp.local.") is False
+        print("  [OK] URL builder and mDNS device removal verified")
     except Exception as exc:
-        print(f"  [FAIL] URL formatting check FAILED: {exc}")
+        print(f"  [FAIL] URL/discovery check FAILED: {exc}")
         failed += 1
 
     # 4. Zero-Copy Image Transformation Engine

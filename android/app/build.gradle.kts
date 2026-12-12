@@ -78,4 +78,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-service:2.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.1")
+
+    testImplementation("junit:junit:4.13.2")
 }
