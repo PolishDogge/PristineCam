@@ -53,14 +53,14 @@ if typing.TYPE_CHECKING:
 
 try:
     from PyQt6.QtCore import (
-        Qt, QObject, QThread, QTimer,
+        Qt, QObject, QPointF, QThread, QTimer,
         pyqtSignal, pyqtSlot,
     )
-    from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QIntValidator, QPainter, QPixmap
+    from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QIntValidator, QPainter, QPen, QPixmap, QPolygonF
     from PyQt6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
         QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-        QSizePolicy, QStatusBar, QVBoxLayout, QWidget,
+        QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
     )
 except ImportError:
     print("ERROR: PyQt6 not installed.\n  pip install PyQt6")
@@ -223,11 +223,11 @@ _BACKENDS: dict[str, Optional[str]] = {
 _ROT_ANGLES = [0, 90, 180, 270]
 
 _STATUS_STYLE: dict[str, tuple[str, str]] = {
-    "connecting":   ("Connecting…",    "#eab308"),
-    "connected":    ("Connected",      "#10b981"),
-    "reconnecting": ("Reconnecting…",  "#f97316"),
-    "error":        ("Connection error", "#ef4444"),
-    "disconnected": ("Disconnected",   "#71717a"),
+    "connecting":   ("Connecting…",      "#f5a623"),
+    "connected":    ("Connected",        "#22c4a8"),
+    "reconnecting": ("Reconnecting…",    "#f5a623"),
+    "error":        ("Connection error", "#d9383e"),
+    "disconnected": ("Disconnected",     "#8e95a2"),
 }
 
 
@@ -599,10 +599,76 @@ def _vcam_close(cam) -> None:
 # Custom widgets
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _make_icon(kind: str, color: str = "#8e95a2") -> QIcon:
+    """Draw crisp 16x16 monochrome vector icons for secondary controls."""
+    px = QPixmap(16, 16)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == "scan":
+        p.drawEllipse(QPointF(7.0, 7.0), 4.2, 4.2)
+        p.drawLine(QPointF(10.2, 10.2), QPointF(13.8, 13.8))
+    elif kind == "mirror_h":
+        p.drawLine(QPointF(8.0, 2.5), QPointF(8.0, 13.5))
+        p.drawPolygon(QPolygonF([QPointF(2.5, 8.0), QPointF(6.0, 4.8), QPointF(6.0, 11.2)]))
+        p.drawPolygon(QPolygonF([QPointF(13.5, 8.0), QPointF(10.0, 4.8), QPointF(10.0, 11.2)]))
+    elif kind == "mirror_v":
+        p.drawLine(QPointF(2.5, 8.0), QPointF(13.5, 8.0))
+        p.drawPolygon(QPolygonF([QPointF(8.0, 2.5), QPointF(4.8, 6.0), QPointF(11.2, 6.0)]))
+        p.drawPolygon(QPolygonF([QPointF(8.0, 13.5), QPointF(4.8, 10.0), QPointF(11.2, 10.0)]))
+    elif kind == "settings":
+        for y, x in ((4.0, 10.0), (8.0, 5.5), (12.0, 10.5)):
+            p.drawLine(QPointF(2.5, y), QPointF(13.5, y))
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(x, y), 1.6, 1.6)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+    p.end()
+    return QIcon(px)
+
+
+class _ComboBox(QComboBox):
+    """QComboBox with a crisp custom-drawn downward chevron."""
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = "#8e95a2" if self.isEnabled() else "#5c6370"
+        p.setPen(QPen(QColor(color), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0 + 1.0
+        p.drawLine(QPointF(cx - 4.0, cy - 2.2), QPointF(cx, cy + 2.0))
+        p.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 4.0, cy - 2.2))
+        p.end()
+
+
+class _CheckBox(QCheckBox):
+    """QCheckBox with a dark vector checkmark inside its checked indicator."""
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        r = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#081412"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        x, y, w, h = r.x(), r.y(), r.width(), r.height()
+        p.drawLine(QPointF(x + w * 0.24, y + h * 0.53), QPointF(x + w * 0.43, y + h * 0.72))
+        p.drawLine(QPointF(x + w * 0.43, y + h * 0.72), QPointF(x + w * 0.77, y + h * 0.30))
+        p.end()
+
+
 class PreviewWidget(QWidget):
     """
-    Aspect-ratio-preserving live frame viewer.
-    Shows a 'NO SIGNAL' placeholder when no stream is active.
+    Aspect-ratio-preserving live frame viewer with optical viewfinder framing.
     """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -613,6 +679,14 @@ class PreviewWidget(QWidget):
         )
         self.setMinimumSize(320, 240)
         self._px: Optional[QPixmap] = None
+        self._empty_title = "Camera offline"
+        self._empty_sub   = "Start streaming on your phone, then click Connect"
+
+    def set_empty_state(self, title: str, subtitle: str) -> None:
+        self._empty_title = title
+        self._empty_sub   = subtitle
+        if self._px is None:
+            self.update()
 
     def set_frame(self, img: QImage) -> None:
         self._px = QPixmap.fromImage(img)
@@ -624,10 +698,14 @@ class PreviewWidget(QWidget):
 
     def paintEvent(self, _):  # type: ignore[override]
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.fillRect(self.rect(), QColor("#0c0d10"))
 
-        if self._px and not self._px.isNull():
+        rect = self.rect().adjusted(0, 0, -1, -1)
+        p.fillRect(self.rect(), QColor("#08090b"))
+
+        has_frame = bool(self._px and not self._px.isNull())
+        if has_frame and self._px is not None:
             scaled = self._px.scaled(
                 self.size(),
                 Qt.AspectRatioMode.KeepAspectRatio,
@@ -639,70 +717,85 @@ class PreviewWidget(QWidget):
         else:
             self._draw_placeholder(p)
 
+        border_color = QColor("#22c4a8") if has_frame else QColor("#262b34")
+        if has_frame:
+            border_color.setAlpha(140)
+        p.setPen(QPen(border_color, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, 10, 10)
         p.end()
 
     def _draw_placeholder(self, p: QPainter) -> None:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#09090b"))
-        p.drawRect(self.rect())
-        
-        f1 = QFont()
-        f1.setPointSize(14)
-        f1.setWeight(QFont.Weight.DemiBold)
+        pad, arm = 22, 20
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor("#262b34"), 1.5))
+        for cx, cy, dx, dy in (
+            (pad, pad, arm, arm),
+            (w - pad, pad, -arm, arm),
+            (pad, h - pad, arm, -arm),
+            (w - pad, h - pad, -arm, -arm),
+        ):
+            p.drawLine(cx, cy, cx + dx, cy)
+            p.drawLine(cx, cy, cx, cy + dy)
+
+        f1 = QFont("Segoe UI", 13, QFont.Weight.DemiBold)
         p.setFont(f1)
-        p.setPen(QColor("#71717a"))
+        p.setPen(QColor("#eceef2"))
         p.drawText(
-            self.rect(),
+            self.rect().adjusted(24, -14, -24, 0),
             Qt.AlignmentFlag.AlignCenter,
-            "NO SIGNAL"
+            self._empty_title
         )
-        
-        f2 = QFont()
-        f2.setPointSize(10)
+
+        f2 = QFont("Segoe UI", 10)
         p.setFont(f2)
-        p.setPen(QColor("#52525b"))
+        p.setPen(QColor("#8e95a2"))
         p.drawText(
-            self.rect().adjusted(0, 40, 0, 0),
-            Qt.AlignmentFlag.AlignCenter,
-            "Open PristineCam on your phone, then tap Connect"
+            self.rect().adjusted(24, 26, -24, 0),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            self._empty_sub
         )
 
 
 class _SectionLabel(QLabel):
-    """Small all-caps section heading."""
+    """Clean sentence-case section heading."""
 
     def __init__(self, text: str) -> None:
-        super().__init__(text.upper())
+        super().__init__(text)
         self.setStyleSheet(
-            "color:#71717a; font-size:11px; font-weight:700;"
-            "letter-spacing:1px; background:transparent; padding-top:8px;"
+            "color:#8e95a2; font-size:12px; font-weight:600;"
+            "background:transparent; padding-top:4px;"
         )
 
 
 class _StatRow(QWidget):
-    """Label → value display row used in the status panel."""
+    """Label -> right-aligned value display row used in the telemetry panel."""
 
     def __init__(self, key: str, value: str = "—") -> None:
         super().__init__()
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 4, 0, 4)
-        lay.setSpacing(12)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(10)
 
         self._key_lbl = QLabel(key)
-        self._key_lbl.setFixedWidth(82)
-        self._key_lbl.setStyleSheet("color:#a1a1aa; font-size:12px; background:transparent;")
+        self._key_lbl.setStyleSheet("color:#8e95a2; font-size:12px; background:transparent;")
 
         self._val_lbl = QLabel(value)
-        self._val_lbl.setStyleSheet("color:#f4f4f5; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace; font-weight:500; background:transparent;")
+        self._val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._val_lbl.setStyleSheet(
+            "color:#eceef2; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace;"
+            "font-weight:500; background:transparent;"
+        )
 
         lay.addWidget(self._key_lbl)
-        lay.addWidget(self._val_lbl)
         lay.addStretch()
+        lay.addWidget(self._val_lbl)
 
-    def set_text(self, text: str, color: str = "#f4f4f5") -> None:
+    def set_text(self, text: str, color: str = "#eceef2") -> None:
         self._val_lbl.setText(text)
         self._val_lbl.setStyleSheet(
-            f"color:{color}; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace; font-weight:500; background:transparent;"
+            f"color:{color}; font-size:12px; font-family:'Consolas', 'JetBrains Mono', monospace;"
+            "font-weight:500; background:transparent;"
         )
 
 
@@ -716,55 +809,68 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self.setWindowTitle("Settings")
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(400)
         
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(16)
         
         form = QFormLayout()
+        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(14)
         
         # Preview FPS
-        self.fps_cb = QComboBox()
+        self.fps_cb = _ComboBox()
         self.fps_cb.addItems(["5 FPS", "10 FPS", "15 FPS", "30 FPS (Match stream)"])
         self.fps_cb.setToolTip("Lower FPS reduces CPU usage.")
         form.addRow("Preview FPS:", self.fps_cb)
         
         # Preview Resolution
-        self.res_cb = QComboBox()
+        self.res_cb = _ComboBox()
         self.res_cb.addItems(["480×270", "640×360", "960×540", "Native / Source"])
         self.res_cb.setToolTip("Lower resolution increases performance.")
         form.addRow("Preview Res:", self.res_cb)
         
         # Virtual Camera Backend
-        self.backend_cb = QComboBox()
+        self.backend_cb = _ComboBox()
         for label in _BACKENDS:
             self.backend_cb.addItem(label)
         self.backend_cb.setToolTip("Select virtual camera backend driver.")
         form.addRow("VCam Backend:", self.backend_cb)
         
         # Stream Codec
-        self.codec_cb = QComboBox()
+        self.codec_cb = _ComboBox()
         self.codec_cb.addItems(["H.264 Hardware (Fastest)", "MJPEG (Legacy)"])
         self.codec_cb.setToolTip("Video stream codec. H.264 uses hardware acceleration on both phone and PC.")
         form.addRow("Stream Codec:", self.codec_cb)
 
         # Target Framerate
-        self.target_fps_cb = QComboBox()
+        self.target_fps_cb = _ComboBox()
         self.target_fps_cb.addItems(["Auto (Match phone stream)", "30 FPS (Force)", "60 FPS (Force)"])
         self.target_fps_cb.setToolTip("Stream and virtual camera framerate. 'Auto' dynamically synchronizes with the phone.")
         form.addRow("Target FPS:", self.target_fps_cb)
 
         # Show Stats
-        self.stats_chk = QCheckBox("Show Performance Stats")
+        self.stats_chk = _CheckBox("Show Performance Stats")
         self.stats_chk.setToolTip("Toggle visibility of FPS, Latency, and Resolution.")
         form.addRow("", self.stats_chk)
 
-        self.ipv6_chk = QCheckBox("Show IPv6 connections")
+        self.ipv6_chk = _CheckBox("Show IPv6 connections")
         self.ipv6_chk.setToolTip("Include IPv6 addresses in discovered devices list.")
         form.addRow("", self.ipv6_chk)
 
         lay.addLayout(form)
 
         bbox = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = bbox.button(QDialogButtonBox.StandardButton.Ok)
+        cancel_btn = bbox.button(QDialogButtonBox.StandardButton.Cancel)
+        if ok_btn:
+            ok_btn.setObjectName("PrimaryBtn")
+            ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ok_btn.setMinimumWidth(84)
+        if cancel_btn:
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cancel_btn.setMinimumWidth(84)
         bbox.accepted.connect(self.accept)
         bbox.rejected.connect(self.reject)
         lay.addWidget(bbox)
@@ -865,17 +971,23 @@ class MainWindow(QMainWindow):
         # App header
         hdr = QWidget()
         hdr_lay = QHBoxLayout(hdr)
-        hdr_lay.setContentsMargins(0, 0, 0, 14)
-        hdr_lay.setSpacing(8)
-        _dot = QLabel("●")
-        _dot.setStyleSheet("color:#12b886; font-size:9px; padding-top:3px;")
+        hdr_lay.setContentsMargins(0, 0, 0, 12)
+        hdr_lay.setSpacing(10)
+        self._hdr_dot = QLabel("●")
+        self._hdr_dot.setStyleSheet("color:#22c4a8; font-size:10px;")
         _name = QLabel("PristineCam")
         _name.setStyleSheet(
-            "font-size:17px; font-weight:700; color:#dde0e8; letter-spacing:-0.4px;"
+            "font-size:18px; font-weight:600; color:#eceef2; letter-spacing:-0.4px;"
         )
-        hdr_lay.addWidget(_dot)
+        self._hdr_badge = QLabel("Standby")
+        self._hdr_badge.setStyleSheet(
+            "background:#15181e; border:1px solid #262b34; border-radius:6px;"
+            "padding:4px 10px; color:#8e95a2; font-size:11px; font-weight:600;"
+        )
+        hdr_lay.addWidget(self._hdr_dot)
         hdr_lay.addWidget(_name)
         hdr_lay.addStretch()
+        hdr_lay.addWidget(self._hdr_badge)
         left_lay.addWidget(hdr)
 
         self._preview = PreviewWidget()
@@ -884,10 +996,10 @@ class MainWindow(QMainWindow):
         # ── Right: controls ──────────────────────────────────────────────
         right = QWidget()
         right.setObjectName("CtrlPanel")
-        right.setFixedWidth(280)
+        right.setFixedWidth(308)
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(20, 24, 20, 24)
-        right_lay.setSpacing(12)
+        right_lay.setContentsMargins(20, 20, 20, 20)
+        right_lay.setSpacing(10)
 
         # ··· Connection ·················································
         right_lay.addWidget(_SectionLabel("Connection"))
@@ -902,12 +1014,12 @@ class MainWindow(QMainWindow):
         self._port = QLineEdit()
         self._port.setValidator(QIntValidator(1, 65535))
         self._port.setPlaceholderText("8080")
-        self._port.setMaximumWidth(60)
+        self._port.setMaximumWidth(64)
         ip_port_lay.addWidget(self._port, stretch=1)
         right_lay.addLayout(ip_port_lay)
         # Auto-discovery row — only built when zeroconf is available
         if HAS_ZEROCONF:
-            self._discover_cb = QComboBox()
+            self._discover_cb = _ComboBox()
             self._discover_cb.setPlaceholderText("Found devices will appear here")
             self._discover_cb.setToolTip("PristineCam devices found on your network — select one to connect instantly")
             self._discover_cb.currentIndexChanged.connect(self._on_discover_selected)
@@ -915,12 +1027,13 @@ class MainWindow(QMainWindow):
             right_lay.addWidget(self._discover_cb)
 
             self._scan_btn = QPushButton("Scan for devices")
+            self._scan_btn.setIcon(_make_icon("scan", "#eceef2"))
             self._scan_btn.setToolTip("Restart mDNS scan for PristineCam devices on the local network")
             self._scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self._scan_btn.clicked.connect(self._rescan_devices)
             right_lay.addWidget(self._scan_btn)
 
-        self._usb = QCheckBox("USB Mode (ADB port-forward)")
+        self._usb = _CheckBox("USB mode (ADB)")
         self._usb.setToolTip("Use ADB over USB instead of Wi-Fi for lower latency.")
         self._usb.toggled.connect(self._on_usb_toggled)
         right_lay.addWidget(self._usb)
@@ -931,32 +1044,33 @@ class MainWindow(QMainWindow):
         self._conn_btn.clicked.connect(self._toggle_connection)
         right_lay.addWidget(self._conn_btn)
         
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
-        # ··· Status ·····················································
-        right_lay.addWidget(_SectionLabel("Status"))
-        self._s_state   = _StatRow("State",      "Disconnected")
+        # ··· Telemetry ··················································
+        right_lay.addWidget(_SectionLabel("Telemetry"))
         self._s_fps     = _StatRow("FPS",        "—")
         self._s_lat     = _StatRow("Latency",    "—")
         self._s_res     = _StatRow("Resolution", "—")
         self._s_battery = _StatRow("Battery",    "—")
-        for w in (self._s_state, self._s_fps, self._s_lat, self._s_res, self._s_battery):
+        for w in (self._s_fps, self._s_lat, self._s_res, self._s_battery):
             right_lay.addWidget(w)
 
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
-        # ··· Transform ··················································
-        right_lay.addWidget(_SectionLabel("Transform"))
+        # ··· Framing ····················································
+        right_lay.addWidget(_SectionLabel("Framing"))
         
         mir_lay = QHBoxLayout()
         mir_lay.setContentsMargins(0, 0, 0, 0)
         mir_lay.setSpacing(8)
         self._flip_h = QPushButton("Mirror H")
         self._flip_h.setCheckable(True)
+        self._flip_h.setIcon(_make_icon("mirror_h", "#8e95a2"))
         self._flip_h.setCursor(Qt.CursorShape.PointingHandCursor)
         self._flip_h.toggled.connect(self._on_flip_h)
         self._flip_v = QPushButton("Mirror V")
         self._flip_v.setCheckable(True)
+        self._flip_v.setIcon(_make_icon("mirror_v", "#8e95a2"))
         self._flip_v.setCursor(Qt.CursorShape.PointingHandCursor)
         self._flip_v.toggled.connect(self._on_flip_v)
         mir_lay.addWidget(self._flip_h)
@@ -967,47 +1081,39 @@ class MainWindow(QMainWindow):
         rot_lay.setContentsMargins(0, 0, 0, 0)
         rot_lay.setSpacing(8)
         rot_lbl = QLabel("Rotate")
-        rot_lbl.setStyleSheet("color:#a1a1aa; font-size:13px;")
+        rot_lbl.setStyleSheet("color:#8e95a2; font-size:12px;")
         rot_lay.addWidget(rot_lbl)
-        self._rot = QComboBox()
+        self._rot = _ComboBox()
         self._rot.addItems(["0°", "90°", "180°", "270°"])
         self._rot.currentIndexChanged.connect(self._on_rotation)
         rot_lay.addWidget(self._rot, stretch=1)
         right_lay.addLayout(rot_lay)
 
-        right_lay.addSpacing(12)
+        right_lay.addSpacing(6)
 
         # ··· Display & Output ·············································
         right_lay.addWidget(_SectionLabel("Output"))
         
-        self._preview_chk = QCheckBox("Show Preview")
+        self._preview_chk = _CheckBox("Show preview")
         self._preview_chk.setChecked(True)
         self._preview_chk.toggled.connect(self._on_preview_toggled)
         right_lay.addWidget(self._preview_chk)
 
         self._settings_btn = QPushButton("Settings")
+        self._settings_btn.setIcon(_make_icon("settings", "#eceef2"))
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._settings_btn.clicked.connect(self._open_settings)
         right_lay.addWidget(self._settings_btn)
 
         if not HAS_VCAM:
-            vcam_warn = QLabel("⚠ pyvirtualcam not installed")
-            vcam_warn.setStyleSheet("color:#ef4444; font-size:12px; padding:2px 0;")
+            vcam_warn = QLabel("pyvirtualcam not installed")
+            vcam_warn.setStyleSheet("color:#d9383e; font-size:12px; padding:2px 0;")
             right_lay.addWidget(vcam_warn)
 
         right_lay.addStretch()
 
-        footer = QLabel("No telemetry · Local only · Open source")
-        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footer.setStyleSheet("color:#52525b; font-size:11px; padding-top:4px;")
-        right_lay.addWidget(footer)
-
         root_lay.addWidget(left, stretch=1)
         root_lay.addWidget(right)
-
-        # Status bar
-        sb = QStatusBar()
-        self.setStatusBar(sb)
 
     # ── Settings persistence ─────────────────────────────────────────────
 
@@ -1073,11 +1179,11 @@ class MainWindow(QMainWindow):
         symbol = " (Charging)" if charging else ""
         # Color: green ≥50, orange ≥20, red <20
         if level >= 50:
-            color = "#10b981"
+            color = "#22c4a8"
         elif level >= 20:
-            color = "#f97316"
+            color = "#f5a623"
         else:
-            color = "#ef4444"
+            color = "#d9383e"
         self._s_battery.set_text(f"{level}%{symbol}", color=color)
 
     # ── mDNS Discovery ───────────────────────────────────────────────
@@ -1092,7 +1198,7 @@ class MainWindow(QMainWindow):
             self._discovery.device_lost.connect(self._on_device_lost)
             self._discovery.start()
         except Exception as exc:
-            self.statusBar().showMessage(f"Discovery unavailable: {exc}", 5000)
+            debug_log(f"Discovery unavailable: {exc}")
 
     def _rescan_devices(self) -> None:
         """Stop and restart the mDNS scanner (triggered by the Scan button)."""
@@ -1235,7 +1341,9 @@ class MainWindow(QMainWindow):
             if not ok:
                 QMessageBox.critical(self, "ADB Error", msg)
                 return
-            self.statusBar().showMessage(f"✔  {msg}", 4000)
+
+        host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+        self._preview.set_empty_state(f"Connecting to {host}…", "Waiting for video stream")
 
         b_idx = self._cfg.get("backend_idx", 0)
         b_keys = list(_BACKENDS.keys())
@@ -1292,9 +1400,12 @@ class MainWindow(QMainWindow):
                 _adb_remove_forward(port)
             except ValueError:
                 pass
+        self._preview.set_empty_state(
+            "Camera offline",
+            "Start streaming on your phone, then click Connect",
+        )
         self._preview.clear_frame()
         self._set_ui_connected(False)
-        self._s_state.set_text("Disconnected", "#71717a")
         for row in (self._s_fps, self._s_lat, self._s_res):
             row.set_text("—")
 
@@ -1306,40 +1417,70 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(float)
     def _on_latency(self, v: float) -> None:
-        color = "#10b981" if v < LATENCY_GOOD_MS else "#eab308" if v < LATENCY_WARN_MS else "#ef4444"
+        color = "#22c4a8" if v < LATENCY_GOOD_MS else "#f5a623" if v < LATENCY_WARN_MS else "#d9383e"
         self._s_lat.set_text(f"{v:.0f} ms", color)
 
     @pyqtSlot(int, int)
     def _on_resolution(self, w: int, h: int) -> None:
         self._s_res.set_text(f"{w} × {h}")
+        if self._connected:
+            self._hdr_badge.setText(f"Live {w}×{h}")
 
     @pyqtSlot(str)
     def _on_status(self, state: str) -> None:
-        label, color = _STATUS_STYLE.get(state, ("Unknown", "#71717a"))
-        self._s_state.set_text(f"● {label}", color)
+        label, color = _STATUS_STYLE.get(state, ("Unknown", "#8e95a2"))
+        self._hdr_dot.setStyleSheet(
+            f"color:{'#d9383e' if state == 'connected' else color}; font-size:10px;"
+        )
+        if state != "connected":
+            self._hdr_badge.setText(label)
+            self._hdr_badge.setStyleSheet(
+                f"background:#15181e; border:1px solid #262b34; border-radius:6px;"
+                f"padding:4px 10px; color:{color}; font-size:11px; font-weight:600;"
+            )
+            host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+            if state == "connecting":
+                self._preview.set_empty_state(f"Connecting to {host}…", "Waiting for video stream")
+            elif state == "reconnecting":
+                self._preview.set_empty_state(f"Reconnecting to {host}…", "Stream interrupted")
+        else:
+            self._hdr_badge.setText(label)
+            self._hdr_badge.setStyleSheet(
+                "background:#0e3832; border:1px solid #22c4a8; border-radius:6px;"
+                "padding:4px 10px; color:#22c4a8; font-size:11px; font-weight:600;"
+            )
+            self._preview.set_empty_state(
+                "Preview paused",
+                "Virtual camera is active — check Show preview to monitor",
+            )
 
         if state == "disconnected" and self._connected:
             self._do_disconnect()
 
     @pyqtSlot(str)
     def _on_status_message(self, msg: str) -> None:
-        self.statusBar().showMessage(msg, 6000)
+        debug_log(msg)
+        if msg.startswith("Failed:") or "stalled" in msg.lower():
+            host = "127.0.0.1" if self._usb.isChecked() else (self._ip.text().strip() or "192.168.1.100")
+            self._preview.set_empty_state(f"Connecting to {host}…", msg)
 
     @pyqtSlot(str)
     def _on_error(self, msg: str) -> None:
-        self.statusBar().showMessage(f"⚠  {msg}", 6000)
+        debug_log(f"Error: {msg}")
 
     @pyqtSlot(int)
     def _on_fps_negotiated(self, fps: int) -> None:
-        self.statusBar().showMessage(f"Stream framerate auto-negotiated: {fps} FPS", 4000)
+        debug_log(f"Stream framerate auto-negotiated: {fps} FPS")
 
     # ── Real-time control slots ───────────────────────────────────────────
 
     def _on_flip_h(self, v: bool) -> None:
+        self._flip_h.setIcon(_make_icon("mirror_h", "#22c4a8" if v else "#8e95a2"))
         if self._worker:
             self._worker.mirror_h = v
 
     def _on_flip_v(self, v: bool) -> None:
+        self._flip_v.setIcon(_make_icon("mirror_v", "#22c4a8" if v else "#8e95a2"))
         if self._worker:
             self._worker.mirror_v = v
 
@@ -1366,15 +1507,21 @@ class MainWindow(QMainWindow):
             self._conn_btn.setText("Disconnect")
             self._conn_btn.setStyleSheet(
                 "QPushButton#ConnBtn {"
-                "  background:#ef4444; border:none; color:#ffffff;"
-                "  font-size:14px; font-weight:600; min-height:36px; border-radius:6px;"
+                "  background:#d9383e; border:none; color:#ffffff;"
+                "  font-size:14px; font-weight:600; min-height:38px; border-radius:8px;"
                 "}"
-                "QPushButton#ConnBtn:hover { background:#dc2626; }"
-                "QPushButton#ConnBtn:pressed { background:#b91c1c; }"
+                "QPushButton#ConnBtn:hover { background:#e0484e; }"
+                "QPushButton#ConnBtn:pressed { background:#b92b30; }"
             )
         else:
             self._conn_btn.setText("Connect")
             self._conn_btn.setStyleSheet("")
+            self._hdr_dot.setStyleSheet("color:#22c4a8; font-size:10px;")
+            self._hdr_badge.setText("Standby")
+            self._hdr_badge.setStyleSheet(
+                "background:#15181e; border:1px solid #262b34; border-radius:6px;"
+                "padding:4px 10px; color:#8e95a2; font-size:11px; font-weight:600;"
+            )
 
         for w in (self._ip, self._port, self._usb, self._settings_btn):
             w.setEnabled(not connected)
@@ -1428,137 +1575,134 @@ class MainWindow(QMainWindow):
 _QSS = """
 /* ─ Base ─────────────────────────────────────────────────────────── */
 QMainWindow, QDialog, QWidget {
-    background: #09090b;
-    color: #f4f4f5;
+    background: #0d0f12;
+    color: #eceef2;
     font-family: "Segoe UI", "Inter", "SF Pro Text", Helvetica, Arial, sans-serif;
     font-size: 13px;
 }
 
 /* ─ Controls panel ───────────────────────────────────────────────── */
 #CtrlPanel {
-    background: #121316;
-    border-left: 1px solid #27272a;
+    background: #15181e;
+    border-left: 1px solid #262b34;
 }
 
 /* ─ Labels ───────────────────────────────────────────────────────── */
 QLabel {
-    color: #a1a1aa;
+    color: #8e95a2;
     background: transparent;
 }
 
 /* ─ Inputs ───────────────────────────────────────────────────────── */
 QLineEdit {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #0d0f12;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 6px 10px;
-    color: #f4f4f5;
-    selection-background-color: #3b82f6;
+    color: #eceef2;
+    selection-background-color: #169e88;
     min-height: 22px;
 }
-QLineEdit:focus { border-color: #3b82f6; }
-QLineEdit:disabled { color: #71717a; background: #18181b; }
+QLineEdit:focus { border-color: #22c4a8; }
+QLineEdit:disabled { color: #5c6370; background: #101216; }
 
 /* ─ Combo boxes ──────────────────────────────────────────────────── */
 QComboBox {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #0d0f12;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 6px 10px;
-    color: #f4f4f5;
+    color: #eceef2;
     min-height: 22px;
 }
-QComboBox:hover { border-color: #52525b; }
-QComboBox:disabled { color: #71717a; }
-QComboBox::drop-down { border: none; width: 24px; }
+QComboBox:hover { border-color: #3a414e; }
+QComboBox:disabled { color: #5c6370; }
+QComboBox::drop-down { border: none; width: 26px; }
 QComboBox::down-arrow {
+    image: none;
     width: 0; height: 0;
-    border-left:  4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top:   5px solid #a1a1aa;
-    margin-right: 8px;
 }
 QComboBox QAbstractItemView {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    selection-background-color: #3b82f6;
-    selection-color: #fff;
-    color: #f4f4f5;
+    background: #15181e;
+    border: 1px solid #262b34;
+    selection-background-color: #0e3832;
+    selection-color: #22c4a8;
+    color: #eceef2;
     outline: none;
-    padding: 2px;
+    padding: 4px;
 }
 
 /* ─ Checkboxes ───────────────────────────────────────────────────── */
-QCheckBox { color: #f4f4f5; spacing: 8px; font-size: 13px; background: transparent; }
+QCheckBox { color: #eceef2; spacing: 8px; font-size: 13px; background: transparent; }
 QCheckBox::indicator {
-    width: 18px; height: 18px;
-    border-radius: 4px;
-    border: 1px solid #3f3f46;
-    background: #18181b;
+    width: 17px; height: 17px;
+    border-radius: 5px;
+    border: 1px solid #353b47;
+    background: #0d0f12;
 }
-QCheckBox::indicator:hover { border-color: #52525b; }
-QCheckBox::indicator:checked { background: #3b82f6; border-color: #3b82f6; }
-QCheckBox::indicator:disabled { background: #09090b; border-color: #27272a; }
-QCheckBox:disabled { color: #52525b; }
+QCheckBox::indicator:hover { border-color: #22c4a8; }
+QCheckBox::indicator:checked { background: #22c4a8; border-color: #22c4a8; }
+QCheckBox::indicator:disabled { background: #0d0f12; border-color: #262b34; }
+QCheckBox:disabled { color: #5c6370; }
 
 /* ─ Buttons (default) ────────────────────────────────────────────── */
 QPushButton {
-    background: #27272a;
-    border: 1px solid #3f3f46;
-    border-radius: 6px;
+    background: #1b1f27;
+    border: 1px solid #262b34;
+    border-radius: 8px;
     padding: 7px 14px;
-    color: #e4e4e7;
+    color: #eceef2;
     font-size: 13px;
     font-weight: 500;
     min-height: 22px;
 }
-QPushButton:hover  { background: #3f3f46; border-color: #52525b; }
-QPushButton:pressed { background: #18181b; }
+QPushButton:hover  { background: #222731; border-color: #3a414e; }
+QPushButton:pressed { background: #101216; }
 QPushButton:checked {
-    background: #3b82f6;
-    border-color: #3b82f6;
-    color: #ffffff;
+    background: #0e3832;
+    border-color: #22c4a8;
+    color: #22c4a8;
 }
-QPushButton:checked:hover { background: #2563eb; }
-QPushButton:disabled { color: #71717a; border-color: #3f3f46; background: #18181b; }
+QPushButton:checked:hover { background: #13473f; }
+QPushButton:disabled { color: #5c6370; border-color: #262b34; background: #101216; }
 
-/* ─ Connect button ───────────────────────────────────────────────── */
-QPushButton#ConnBtn {
-    background: #10b981;
+/* ─ Primary CTA buttons ──────────────────────────────────────────── */
+QPushButton#ConnBtn, QPushButton#PrimaryBtn {
+    background: #22c4a8;
     border: none;
-    color: #ffffff;
-    font-size: 14px;
+    color: #081412;
+    font-size: 13px;
     font-weight: 600;
-    min-height: 36px;
-    border-radius: 6px;
+    min-height: 30px;
+    border-radius: 8px;
 }
-QPushButton#ConnBtn:hover   { background: #059669; }
-QPushButton#ConnBtn:pressed { background: #047857; }
-QPushButton#ConnBtn:disabled { background: #27272a; color: #52525b; }
+QPushButton#ConnBtn {
+    font-size: 14px;
+    min-height: 38px;
+}
+QPushButton#ConnBtn:hover, QPushButton#PrimaryBtn:hover   { background: #2bd5b7; }
+QPushButton#ConnBtn:pressed, QPushButton#PrimaryBtn:pressed { background: #169e88; }
+QPushButton#ConnBtn:disabled, QPushButton#PrimaryBtn:disabled { background: #1b1f27; color: #5c6370; }
 
 /* ─ Scrollbars ───────────────────────────────────────────────────── */
 QScrollBar:vertical {
-    background: #09090b; width: 10px; border-radius: 5px;
+    background: #0d0f12; width: 10px; border-radius: 5px;
 }
 QScrollBar::handle:vertical {
-    background: #27272a; border-radius: 5px; min-height: 24px;
+    background: #262b34; border-radius: 5px; min-height: 24px;
 }
-QScrollBar::handle:vertical:hover { background: #3f3f46; }
+QScrollBar::handle:vertical:hover { background: #3a414e; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 
 /* ─ Tool tips ────────────────────────────────────────────────────── */
 QToolTip {
-    background: #18181b;
-    border: 1px solid #3f3f46;
-    color: #f4f4f5;
+    background: #15181e;
+    border: 1px solid #262b34;
+    color: #eceef2;
     padding: 6px 10px;
-    border-radius: 4px;
+    border-radius: 6px;
     font-size: 12px;
 }
-
-/* ─ Status bar ───────────────────────────────────────────────────── */
-QStatusBar { background: #09090b; color: #71717a; font-size: 12px; border: none; border-top: 1px solid #27272a; }
-QStatusBar::item { border: none; }
 """
 
 
