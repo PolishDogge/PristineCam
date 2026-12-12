@@ -1125,8 +1125,12 @@ class MainWindow(QMainWindow):
 
     def _on_device_lost(self, name: str) -> None:
         """Slot — called on main thread via Qt queued connection."""
-        self._discovered.pop(name, None)
-        self._refresh_device_dropdown()
+        prefix = f"{name} ["
+        stale = [k for k in self._discovered if k == name or k.startswith(prefix)]
+        for k in stale:
+            del self._discovered[k]
+        if stale:
+            self._refresh_device_dropdown()
 
     def _refresh_device_dropdown(self) -> None:
         if not HAS_ZEROCONF:
