@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -18,9 +19,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -357,7 +360,7 @@ class StreamingService : LifecycleService() {
 
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun applyCamera2Options() {
-        val ctrl = camera?.cameraControl ?: return
+        val cam = camera ?: return
         val awbMode = when (_wbMode.value) {
             "DAYLIGHT"     -> 5
             "CLOUDY"       -> 7
@@ -366,8 +369,15 @@ class StreamingService : LifecycleService() {
             else           -> 1  // AUTO
         }
         val fps = _targetFps.value
-        val range = if (fps >= 60) Range(60, 60) else Range(30, 30)
-        Camera2CameraControl.from(ctrl).captureRequestOptions = CaptureRequestOptions.Builder()
+        val supported = Camera2CameraInfo.from(cam.cameraInfo)
+            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val range = supported?.let { ranges ->
+            ranges.firstOrNull { it.lower == fps && it.upper == fps }
+                ?: ranges.filter { it.upper >= fps }.maxWithOrNull(compareBy({ it.lower }, { it.upper }))
+                ?: ranges.maxWithOrNull(compareBy({ it.upper }, { it.lower }))
+        } ?: Range(fps, fps)
+
+        Camera2CameraControl.from(cam.cameraControl).captureRequestOptions = CaptureRequestOptions.Builder()
             .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbMode)
             .build()
@@ -428,12 +438,27 @@ class StreamingService : LifecycleService() {
             previewUseCase?.let { add(it) }
         }
         if (useCases.isNotEmpty()) {
-            runCatching {
+            val bound = try {
                 camera = provider.bindToLifecycle(this, cameraSelector, *useCases.toTypedArray())
-                applyCamera2Options()
-                if (_torchEnabled.value) camera?.cameraControl?.enableTorch(true)
-                if (_exposureIndex.value != 0) camera?.cameraControl?.setExposureCompensationIndex(_exposureIndex.value)
+                true
+            } catch (e: Exception) {
+                Log.w("StreamingService", "Camera bind failed, retrying without preview", e)
+                val analysis = imageAnalysis
+                if (previewUseCase != null && analysis != null) {
+                    runCatching {
+                        provider.unbindAll()
+                        camera = provider.bindToLifecycle(this, cameraSelector, analysis)
+                    }.isSuccess
+                } else false
             }
+            if (!bound) {
+                Log.e("StreamingService", "Failed to bind camera use cases; stopping stream")
+                stopStreaming()
+                return
+            }
+            applyCamera2Options()
+            if (_torchEnabled.value) camera?.cameraControl?.enableTorch(true)
+            if (_exposureIndex.value != 0) camera?.cameraControl?.setExposureCompensationIndex(_exposureIndex.value)
         }
     }
 
