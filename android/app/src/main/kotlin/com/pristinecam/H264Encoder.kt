@@ -273,6 +273,7 @@ class H264Encoder(
         isRunning.set(false)
         try {
             drainThread?.interrupt()
+            drainThread?.join(200)
             drainThread = null
         } catch (_: Exception) {}
 

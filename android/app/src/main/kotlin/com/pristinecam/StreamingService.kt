@@ -91,7 +91,6 @@ class StreamingService : LifecycleService() {
         if (fps == _targetFps.value) return
         _targetFps.value = fps
         if (_isStreaming.value) {
-            ensureH264Encoder()
             rebindCamera()
         }
     }
@@ -132,6 +131,8 @@ class StreamingService : LifecycleService() {
 
     // ── H.264 All-Intra Encoder & MPEG-TS Muxer ──────────────────────────────
     private var h264Encoder: H264Encoder? = null
+    private val encoderLock = Any()
+    @Volatile private var encoderEnabled = false
     private val tsMuxer = TsMuxer()
 
     // ── Wake lock ─────────────────────────────────────────────────────────────
@@ -232,9 +233,9 @@ class StreamingService : LifecycleService() {
         
         registerNsd(currentPort)
         mjpegServer.onH264ClientConnected = {
-            h264Encoder?.requestKeyFrame()
+            synchronized(encoderLock) { h264Encoder?.requestKeyFrame() }
         }
-        ensureH264Encoder()
+        synchronized(encoderLock) { encoderEnabled = true }
         initCamera()
         _isStreaming.value = true
         refreshStreamUrl(currentPort)
@@ -263,8 +264,11 @@ class StreamingService : LifecycleService() {
         _isScreenSaverActive.value = false
         unregisterNsd()
         releaseCamera()
-        h264Encoder?.release()
-        h264Encoder = null
+        synchronized(encoderLock) {
+            encoderEnabled = false
+            h264Encoder?.release()
+            h264Encoder = null
+        }
         mjpegServer.onAllClientsDisconnected = null  // prevent stale callbacks
         mjpegServer.onH264ClientConnected    = null
         mjpegServer.statusProvider           = null
@@ -313,7 +317,6 @@ class StreamingService : LifecycleService() {
         if (res == _resolution.value) return
         _resolution.value = res
         if (_isStreaming.value) {
-            ensureH264Encoder()
             imageAnalysis = buildImageAnalysis()
             rebindCamera()
         }
@@ -456,12 +459,15 @@ class StreamingService : LifecycleService() {
             }
             yuvToNv21(proxy, reusableNv21)
 
-            ensureH264Encoder(width, height)
-
             val ptsUs = proxy.imageInfo.timestamp / 1000L
 
-            // Feed hardware H.264 All-Intra encoder
-            h264Encoder?.encodeFrame(reusableNv21, ptsUs)
+            // Feed hardware H.264 encoder under lock so stop/resize never races
+            synchronized(encoderLock) {
+                if (encoderEnabled) {
+                    ensureH264Encoder(width, height)
+                    h264Encoder?.encodeFrame(reusableNv21, ptsUs)
+                }
+            }
 
             // Feed MJPEG fallback
             val yuvImg = YuvImage(reusableNv21, ImageFormat.NV21, width, height, null)
@@ -488,7 +494,7 @@ class StreamingService : LifecycleService() {
             h264Encoder?.release()
             h264Encoder = H264Encoder(w, h, fps, bitrate) { nalBytes, isKey ->
                 val ptsUs = System.nanoTime() / 1000L
-                val tsPacket = tsMuxer.muxNal(nalBytes, ptsUs, isKey)
+                val tsPacket = synchronized(tsMuxer) { tsMuxer.muxNal(nalBytes, ptsUs, isKey) }
                 mjpegServer.pushH264Ts(tsPacket)
             }
         }
